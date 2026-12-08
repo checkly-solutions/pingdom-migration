@@ -1,15 +1,44 @@
 {
-  "name": "pingdom-to-checkly",
-  "version": "1.0.0",
-  "description": "",
-  "main": "index.js",
+  "name": "pingdom-to-checkly-migration",
+  "version": "2.0.0",
+  "description": "Export Pingdom synthetics (uptime + TMS transaction) and convert them into Checkly TypeScript constructs.",
+  "type": "module",
+  "main": "src/01-initial-pingdom-export.ts",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "export": "node --import jiti/register src/01-initial-pingdom-export.ts",
+    "convert:api": "node --import jiti/register src/02-convert-pingdom-api-to-json.ts",
+    "filter-transaction": "node --import jiti/register src/03-filter-transaction-from-api-json.ts",
+    "generate:checkly": "node --import jiti/register src/04-generate-api-check-constructs-from-json.ts",
+    "generate:tcp": "node --import jiti/register src/04b-generate-tcp-monitor-constructs.ts",
+    "generate:dns": "node --import jiti/register src/04c-generate-dns-monitor-constructs.ts",
+    "migrate:api": "npm run convert:api && npm run generate:checkly && npm run generate:tcp && npm run generate:dns",
+    "generate:transaction-specs": "node --import jiti/register src/05-generate-transaction-specs.ts",
+    "generate:transaction-checks": "node --import jiti/register src/06-generate-transaction-constructs.ts",
+    "migrate:transaction": "npm run generate:transaction-specs && npm run generate:transaction-checks",
+    "check:status": "node --import jiti/register src/07-check-pingdom-test-status.ts",
+    "generate:groups": "node --import jiti/register src/08-generate-groups.ts",
+    "add:defaults": "node --import jiti/register src/09-add-default-resources.ts",
+    "generate:report": "node --import jiti/register src/10-generate-migration-report.ts",
+    "migrate:all": "npm run export && npm run filter-transaction && npm run migrate:api && npm run migrate:transaction && npm run check:status && npm run generate:groups && npm run add:defaults && npm run generate:report"
   },
-  "author": "",
-  "license": "ISC",
+  "keywords": [
+    "pingdom",
+    "checkly",
+    "synthetics",
+    "migration"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=18.0.0"
+  },
   "dependencies": {
-    "axios": "^0.19.0",
-    "minimist": "^1.2.6"
+    "dotenv": "^17.2.3"
+  },
+  "devDependencies": {
+    "@types/node": "^25.0.9",
+    "checkly": "^7.12.0",
+    "jiti": "^2.6.1",
+    "ts-node": "^10.9.2",
+    "typescript": "^5.9.3"
   }
 }

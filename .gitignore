@@ -1,2 +1,12 @@
 .idea
+.vscode
 node_modules
+dist
+.env
+.env.local
+.account-name
+checkly-migrated/
+.DS_Store
+*.log
+.pingdom-openapi.yaml
+pingdom-checks*.json
