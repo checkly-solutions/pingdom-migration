@@ -8,6 +8,7 @@
  *   exports/normalized-transaction.json
  *   exports/status-overrides.json          (optional, from step 07)
  *   exports/transaction-step-warnings.json (optional, from step 05)
+ *   exports/alert-plan.json                (optional, from step 02)
  *
  * Writes:
  *   migration-report.json
@@ -31,6 +32,7 @@ import { getExportsDir, getOutputRoot } from './shared/output-config.ts';
 import { generateLogicalId, sanitizeFilename } from './shared/utils.ts';
 import { locationTypeOf } from './shared/location-classifier.ts';
 import type {
+  AlertPlan,
   MigrationMappingRow,
   NormalizedHttpCheck,
   NormalizedTransactionCheck,
@@ -204,7 +206,7 @@ const ENV_VARS: Array<{ key: string; required: boolean; purpose: string }> = [
   { key: 'PINGDOM_TAGS_EXCLUDE', required: false, purpose: 'Drop matching tags' },
   { key: 'PINGDOM_TAGS_EXCLUDE_ALL', required: false, purpose: 'Drop Pingdom auto-tags' },
   { key: 'PINGDOM_TAGS_REMAP', required: false, purpose: 'Rename tags (`old->new`)' },
-  { key: 'PINGDOM_SYNC_CONTACTS', required: false, purpose: 'Export Pingdom alert contacts to exports/pingdom-contacts.json' },
+  { key: 'PINGDOM_INTEGRATIONS_FILE', required: false, purpose: 'What each Pingdom integration ID is (default `./pingdom-integrations.json`)' },
   { key: 'CHECKLY_TCP_PROJECT_NAME', required: false, purpose: 'Write TCP monitors to a separate project' },
   { key: 'CHECKLY_DNS_PROJECT_NAME', required: false, purpose: 'Write DNS monitors to a separate project' },
 ];
@@ -241,6 +243,8 @@ async function main() {
     (await readJson<{ overrides: StatusOverride[] }>(`${exportsDir}/status-overrides.json`))?.overrides ?? [];
   const stepWarnings: StepWarning[] =
     (await readJson<{ warnings: StepWarning[] }>(`${exportsDir}/transaction-step-warnings.json`))?.warnings ?? [];
+
+  const plan = await readJson<AlertPlan>(`${exportsDir}/alert-plan.json`);
 
   const all: AnyCheck[] = [...uptime.checks, ...transaction.checks];
   const rows = all.map(mappingRow);
@@ -312,6 +316,34 @@ async function main() {
 
   const credentials = collectCredentials(uptime.checks, transaction.checks);
 
+  // --- alerting ---
+  const channels = plan?.channels ?? [];
+  const placeholders = channels.filter((c) => c.placeholder);
+  const withoutChannels = migrated.filter((c) => !(c.alerting?.channelVars?.length));
+  const alerting = {
+    alertingExportFound: plan?.alertingExportFound ?? false,
+    channels: channels.map((c) => ({
+      logicalId: c.logicalId,
+      kind: c.kind,
+      target:
+        c.address ??
+        c.phoneNumber ??
+        `integration ${c.integrationId}${c.integration?.type && !c.placeholder ? ` (${c.integration.type}${c.integration.name ? `: ${c.integration.name}` : ''})` : ''}`,
+      sendRecovery: c.sendRecovery,
+      sslExpiryThreshold: c.sslExpiry ? c.sslExpiryThreshold : null,
+      placeholder: c.placeholder,
+      sources: c.sources,
+      checks: c.checks,
+    })),
+    integrations: plan?.integrations ?? [],
+    integrationsFile: plan?.integrationsFile ?? null,
+    maintenanceWindows: plan?.maintenanceWindows ?? [],
+    checksWithoutChannels: withoutChannels.map((c) => ({ id: c.pingdomId, name: c.name })),
+    withReminders: migrated.filter((c) => c.alerting?.reminders).length,
+    withCustomMessage: migrated.filter((c) => c.alerting?.customMessage).length,
+    warnings: plan?.warnings ?? [],
+  };
+
   const totalPingdom = all.length;
   const conversionRate = totalPingdom ? Math.round((migrated.length / totalPingdom) * 100) : 0;
 
@@ -348,6 +380,7 @@ async function main() {
     perCheckWarnings: warned.map((c) => ({ id: c.pingdomId, name: c.name, type: pingdomTypeLabel(c), warnings: c.warnings })),
     credentials,
     pingdomFeatures: features,
+    alerting,
     statusOverrides: overrides,
     transactionStepWarnings: stepWarnings,
   };
@@ -411,6 +444,70 @@ async function main() {
       p(`| ${md(k)} | ${md(v.checkly)} | ${v.count} |`);
     }
     p();
+  }
+
+  p('## Alerting');
+  p();
+  if (!plan) {
+    p('`exports/alert-plan.json` was not found, so no alert channels were generated. Run `npm run convert:api`.');
+    p();
+  } else {
+    if (!plan.alertingExportFound) {
+      p('> **Warning:** `exports/pingdom-alerting-export.json` was missing, so Pingdom contacts and teams were not resolved. Re-run `npm run export`.');
+      p();
+    }
+    const integ = alerting.integrations;
+    const integPending = integ.filter((i) => i.status === 'needs-input');
+    p(`- **Alert channels generated:** ${channels.length} (${channels.filter((c) => c.kind === 'email').length} email, ${channels.filter((c) => c.kind === 'sms').length} SMS, ${channels.filter((c) => c.kind === 'integration').length} integration)`);
+    p(`- **Pingdom integrations used:** ${integ.length} (${integ.length - integPending.length} configured, ${integPending.length} need input)`);
+    p(`- **Checks with reminders** (\`notifyagainevery\`): ${alerting.withReminders}`);
+    p(`- **Checks with no alert channels** (none set in Pingdom): ${withoutChannels.length}`);
+    p(`- **Maintenance windows:** ${alerting.maintenanceWindows.length}`);
+    p();
+    if (channels.length) {
+      p('Each Pingdom notification target became one Checkly channel; every check subscribes to the channels it alerted in Pingdom. A target is split into several channels only when its checks disagree on recovery notifications or the SSL expiry threshold.');
+      p();
+      p('| Channel (logical ID) | Type | Target | Recovery | SSL Expiry | Checks | From |');
+      p('|----------------------|------|--------|----------|------------|--------|------|');
+      for (const c of alerting.channels) {
+        p(`| \`${c.logicalId}\` | ${c.kind}${c.placeholder ? ' (TODO)' : ''} | ${md(c.target)} | ${c.sendRecovery ? 'yes' : 'no'} | ${c.sslExpiryThreshold ? `${c.sslExpiryThreshold} days` : 'off'} | ${c.checks.length} | ${md(c.sources.join(', '))} |`);
+      }
+      p();
+    }
+    if (integ.length) {
+      p('### Integrations');
+      p();
+      p("Pingdom's API returns only integration IDs, not their type or settings. Integrations described in the integrations file");
+      p(`${alerting.integrationsFile ? `(\`${alerting.integrationsFile}\`) ` : ''}became real channels; the rest are placeholder webhooks that keep every check subscribed until the details are known.`);
+      p();
+      p('| Pingdom Integration | Known Type / Name | Status | Still Needed | Used By |');
+      p('|---------------------|-------------------|--------|--------------|---------|');
+      for (const i of integ) {
+        const known = [i.config.type, i.config.name].filter(Boolean).join(' / ') || 'unknown';
+        p(`| ${i.integrationId} | ${md(known)} | ${i.status === 'configured' ? 'configured' : '**needs input**'} | ${i.missing.length ? md(i.missing.join(', ')) : '—'} | ${md(i.usedBy.join('; '))} |`);
+      }
+      p();
+      if (integPending.length) {
+        p('**To finish these:** open `exports/pingdom-integrations.template.json` (every ID is pre-filled with what is known), add the `type` and the required fields from Pingdom → Integrations or the customer\'s alerting tool, save it as `pingdom-integrations.json` in the migrator folder (or set `PINGDOM_INTEGRATIONS_FILE`), and re-run:');
+        p();
+        p('```bash');
+        p('npm run convert:api && npm run add:defaults && npm run generate:report');
+        p('```');
+        p();
+        p('Required fields: Slack `url` (+ optional `channel`); PagerDuty `serviceKey` (+ `account`, `serviceName`); Opsgenie `apiKey`, `region` (EU|US), `priority` (P1-P5); MS Teams `url`; webhook `url` (+ `method`, `headers`).');
+        p('If you have no access to the customer\'s alerting tools, leave them as placeholders and hand this table to the customer.');
+        p();
+      }
+      if (integ.some((i) => i.status === 'configured')) {
+        p('> Configured integration secrets (service keys, API keys, webhook URLs) are written into `default_resources/alertChannels.ts`; treat that file as sensitive.');
+        p();
+      }
+    }
+    if (alerting.warnings.length) {
+      p('**Alerting warnings:**');
+      for (const w of alerting.warnings) p(`- ${md(w)}`);
+      p();
+    }
   }
 
   p('## Private Locations Required');
@@ -556,22 +653,19 @@ async function main() {
     p('```');
     p();
   }
-  p(`### ${step++}. Configure Alert Channels`);
+  p(`### ${step++}. Review Alert Channels`);
   p();
-  p(`**Edit:** \`${rel}/default_resources/alertChannels.ts\``);
+  p(`**Review:** \`${rel}/default_resources/alertChannels.ts\``);
   p();
-  const alertBits: string[] = [];
-  if (features.integrations) alertBits.push(`${features.integrations} uptime check(s) use Pingdom integrations (webhooks)`);
-  if (features.tmsContacts) alertBits.push(`${features.tmsContacts} TMS check(s) have contacts, teams or integrations`);
-  if (features.customMessage) alertBits.push(`${features.customMessage} check(s) have a custom alert message`);
-  if (features.notifyAgain) alertBits.push(`${features.notifyAgain} check(s) re-notify while down (\`notifyagainevery\`)`);
-  if (alertBits.length) {
-    p('Pingdom alerting is not migrated. In this export:');
-    for (const b of alertBits) p(`- ${b}`);
+  p('Email and SMS channels are generated from Pingdom contacts and teams (see [Alerting](#alerting)). Channels go live on deploy, so confirm the addresses and numbers.');
+  if (placeholders.length) {
     p();
-    p('Set `PINGDOM_SYNC_CONTACTS=true` to dump Pingdom contacts to `exports/pingdom-contacts.json` as a reference.');
-  } else {
-    p('Pingdom alerting (contacts, teams, integrations) is not migrated. Configure Email, Slack, PagerDuty, etc. before deploying.');
+    p(`${placeholders.length} integration channel(s) are still placeholders (see [Integrations](#integrations)). Describe them in the integrations file and re-run, or edit them in \`alertChannels.ts\`, before deploying:`);
+    for (const c of placeholders) p(`- \`${c.varName}\` — Pingdom integration ${c.integrationId}, used by ${c.checks.length} check(s)`);
+  }
+  if (alerting.withCustomMessage) {
+    p();
+    p(`${alerting.withCustomMessage} check(s) had a Pingdom custom alert message; it is kept as a comment in each check file (Checkly has no per-check message).`);
   }
   p();
   p(`### ${step++}. Test the Migration`);
@@ -608,12 +702,17 @@ async function main() {
   p();
   p('### Conversion Notes');
   p('- Pingdom `resolution` maps to the nearest Checkly frequency; TMS 20-minute intervals become `EVERY_15M`.');
-  p('- `sendnotificationwhendown` maps to a linear retry strategy (N-1 retries, max 5).');
+  p('- `sendnotificationwhendown` maps to `alertEscalationPolicy` run-based `failedRunThreshold` (max 5).');
+  p('- `notifyagainevery` maps to unlimited reminders every N × check interval minutes (snapped to 1, 2, 3, 4, 5, 10, 15 or 30).');
+  p('- `notifywhenbackup` maps to `sendRecovery` and `ssl_down_days_before` to `sslExpiry` / `sslExpiryThreshold` on the subscribed channels.');
+  p('- Retries are separate from alerting: each check retries once from a different region, mirroring Pingdom\'s confirmation from a second probe.');
+  p('- `verify_certificate: false` maps to `skipSSL: true`; `ipv6` maps to `ipFamily: "IPv6"` (API and TCP checks).');
+  p('- Contact targets are filtered by check severity (HIGH/LOW), as Pingdom does; TMS `severity_level` is also kept as a `severity:<level>` tag.');
+  p('- Every check is tagged `pingdom_<uptime|tms>_id:<id>`; migrated maintenance windows target these tags.');
   p('- `responsetime_threshold` maps to `maxResponseTime`; `degradedResponseTime` is set to 80% of it.');
   p('- HTTP checks assert status 200, plus `shouldcontain` / `shouldnotcontain` as body assertions.');
   p('- Every check is tagged `source:pingdom` and `migration_check_id:<pingdom id>`.');
-  if (features.sslExpiry) p(`- ${features.sslExpiry} check(s) had Pingdom SSL-expiry alerts; use the alert channel \`sslExpiry\` setting instead.`);
-  if (features.verifyCertOff) p(`- ${features.verifyCertOff} check(s) had certificate verification disabled in Pingdom; review if those targets use self-signed certificates.`);
+  if (features.verifyCertOff) p(`- ${features.verifyCertOff} check(s) had certificate verification disabled in Pingdom and were generated with \`skipSSL: true\`.`);
   p();
   p('### Unsupported Features');
   p();
@@ -623,9 +722,9 @@ async function main() {
   p('| UDP / SMTP / POP3 / IMAP checks | No Checkly equivalent |');
   p('| `httpcustom` XML (`additionalurls`) | Dropped; plain request to the URL is kept |');
   p('| TCP `stringtosend` / `stringtoexpect` | Dropped; only the TCP connection is checked |');
-  p('| Contacts, teams, integrations, `custom_message` | Not migrated; configure alert channels |');
-  p('| `notifyagainevery`, `notifywhenbackup` | Use alert settings on the check, group or channel |');
-  p('| Maintenance windows | Not migrated; use Checkly maintenance windows |');
+  p('| Integration type and settings (Slack, PagerDuty, ...) | Not in the Pingdom API; generated from the integrations file, otherwise a placeholder |');
+  p('| Mobile push notification targets | No Checkly equivalent; not migrated |');
+  p('| `custom_message` | Kept as a comment in the check file |');
   p('| Real User Monitoring (RUM) | Out of scope |');
   p('| Some TMS step operations | Emitted as `TODO:` in the spec (see above) |');
   p();

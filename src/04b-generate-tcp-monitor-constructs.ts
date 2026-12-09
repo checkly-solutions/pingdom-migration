@@ -23,16 +23,16 @@ import {
   filterAndRemapTags,
   generateLogicalId,
   responseTimeBounds,
-  retryStrategyFromPingdom,
   sanitizeFilename,
 } from './shared/utils.ts';
 import { groupRef, locationLines, locationTypeOf } from './shared/location-classifier.ts';
+import { alertChannelImport, alertingComment, alertingLines, maintenanceTag } from './shared/alerting.ts';
 import type { NormalizedTcpCheck } from './shared/types.ts';
 
 function constructSource(check: NormalizedTcpCheck, includeGroupImport: boolean): string {
   const logicalId = `tcp-${generateLogicalId(check.name)}-${check.pingdomId}`;
-  const sanitizedTags = filterAndRemapTags(check.tags);
-  const extraTags = [...new Set([...sanitizedTags, 'source:pingdom', `migration_check_id:${check.pingdomId}`])];
+  const sanitizedTags = filterAndRemapTags(check.tags, new Set(check.autoTags ?? []));
+  const extraTags = [...new Set([...sanitizedTags, 'source:pingdom', `migration_check_id:${check.pingdomId}`, maintenanceTag(check)])];
   const { max, degraded } = responseTimeBounds(check.responseTimeThresholdMs ?? 15000);
   const frequency = convertFrequencyMinutes(check.frequencyMinutes);
   const warningBlock = check.warnings.length
@@ -45,12 +45,14 @@ function constructSource(check: NormalizedTcpCheck, includeGroupImport: boolean)
   return `/**
  * Migrated from Pingdom check: ${check.pingdomId} — ${check.name}
  */${warningBlock}
+${alertingComment(check.alerting)}
 import {
   TcpMonitor,
   Frequency,
   RetryStrategyBuilder,
+  AlertEscalationBuilder,
 } from "checkly/constructs";
-import { alertChannels } from "../../../default_resources/alertChannels";
+${alertChannelImport(check.alerting)}
 ${groupImport}
 
 new TcpMonitor("${logicalId}", {
@@ -58,7 +60,7 @@ new TcpMonitor("${logicalId}", {
   tags: ${JSON.stringify(extraTags)},
   request: {
     hostname: "${escapeString(check.hostname)}",
-    port: ${check.port},
+    port: ${check.port},${check.ipFamily ? `\n    ipFamily: "${check.ipFamily}",` : ''}
   },
   frequency: Frequency.${frequency},
 ${locationLines(check)}
@@ -66,8 +68,7 @@ ${locationLines(check)}
   maxResponseTime: ${max},
   activated: ${check.activated},
   muted: false,
-  retryStrategy: ${retryStrategyFromPingdom(check.sendNotificationWhenDown)},
-  alertChannels,
+${alertingLines(check.alerting)}
 ${groupLine}});
 `;
 }

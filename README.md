@@ -79,7 +79,6 @@ PINGDOM_CHECK_IDS=12345,tms:67890      # only export these check IDs (prefix tms
 PINGDOM_TAGS_EXCLUDE=env:staging,temp:*
 PINGDOM_TAGS_EXCLUDE_ALL=true          # drop Pingdom auto-tags (tag type 'a')
 PINGDOM_TAGS_REMAP=old_tag->new_tag
-PINGDOM_SYNC_CONTACTS=true             # export /alerting/contacts to exports/pingdom-contacts.json
 CHECKLY_TCP_PROJECT_NAME=acme-tcp      # split TCP monitors into a standalone Checkly project
 CHECKLY_DNS_PROJECT_NAME=acme-dns      # same, for DNS monitors
 PINGDOM_CHECKS_FILE=./pingdom-checks.json      # use a saved GET /checks response as the check index
@@ -119,6 +118,18 @@ which ones.
 | TMS `recording`    | `BrowserCheck` + Playwright spec | Same translator; recorded playback steps usually still land on supported fns. |
 | Pingdom tags       | Checkly tags         | Filterable via `PINGDOM_TAGS_EXCLUDE` / `PINGDOM_TAGS_REMAP`. Pingdom auto-tags (type `a`) can be dropped in one sweep with `PINGDOM_TAGS_EXCLUDE_ALL=true`. |
 | Paused checks      | `activated: false`   | Preserves the paused state. |
+| `userids`, `teams`, TMS `contact_ids` / `team_ids` | Email / SMS alert channels subscribed per check | One channel per unique Pingdom target (from `/alerting/contacts` and `/alerting/teams`), shared by every check that used it. Targets are filtered by the check's severity (HIGH/LOW). Paused contacts and mobile push targets are skipped. |
+| `integrationids` / `integration_ids` | Slack / PagerDuty / Opsgenie / MS Teams / webhook channel per integration | The Pingdom API returns only integration IDs. Integrations described in the integrations file become real channels; the rest become placeholder webhooks (checks stay subscribed) and are listed in the report. See [Integrations](#integrations). |
+| `sendnotificationwhendown` | `alertEscalationPolicy` run-based `failedRunThreshold` | Capped at 5. |
+| `notifyagainevery` | Reminders (unlimited) | Interval = N × check interval, snapped to 1/2/3/4/5/10/15/30 min. |
+| `notifywhenbackup` | Channel `sendRecovery` | Set per channel in Checkly, so a target whose checks disagree is split into two channels. |
+| `ssl_down_days_before` | Channel `sslExpiry` + `sslExpiryThreshold` | 1-30 days; split per threshold like `notifywhenbackup`. |
+| `verify_certificate: false` | `skipSSL: true` | API checks. |
+| `ipv6` | `ipFamily: "IPv6"` | API checks and TCP monitors (DnsMonitor has no option; warned). |
+| `custom_message` | Comment in the check file | No Checkly equivalent. |
+| TMS `severity_level` | `severity:<level>` tag | Also drives which contact targets are used. |
+| `/maintenance` windows | `MaintenanceWindow` constructs | Target checks by their `pingdom_<uptime\|tms>_id:<id>` tag; recurring windows keep their repeat settings. |
+| Pingdom's down confirmation | `retryStrategy` single retry, different region | Kept separate from alerting (threshold and reminders). |
 | `down` / `unknown` | `activated: false` + tag | Only when `PINGDOM_CHECK_STATUS=true`. See [Failing Test Deactivation](#failing-test-deactivation). |
 
 ### Not Migrated
@@ -148,18 +159,44 @@ Other migration limitations:
 - **TMS step functions the translator doesn't recognize** — written as a `// TODO:` block
   including the raw `fn` + `args`. These are summarized in `transaction-step-warnings.json`
   and in the final report.
-- **Pingdom alert contacts / integrations / teams** — these are not synced to Checkly alert
-  channels automatically. Set `PINGDOM_SYNC_CONTACTS=true` to dump them to
-  `exports/pingdom-contacts.json`; then recreate the equivalent channels manually in
-  `default_resources/alertChannels.ts`.
+- **Pingdom integration settings** — not exposed by the API; see [Integrations](#integrations).
+- **Mobile push notification targets** — Checkly has no push channel; listed as warnings.
+
+## Integrations
+
+Pingdom's API tells you which integration IDs each check alerts, but not what they are.
+The migrator keeps every check ↔ integration link either way, and supports both cases:
+
+- **You know the details** (access to the customer's Pingdom UI or alerting tools): describe
+  them in `pingdom-integrations.json` and they become real Checkly channels.
+- **You don't**: each integration becomes a placeholder webhook, and `migration-report.md`
+  lists every ID with the checks that use it and what is still needed, to hand to the customer.
+
+After `npm run convert:api`, `exports/pingdom-integrations.template.json` lists every
+integration ID in use, pre-filled with what is known. Fill it in, save it as
+`pingdom-integrations.json` (or set `PINGDOM_INTEGRATIONS_FILE`), then re-run
+`npm run convert:api && npm run add:defaults && npm run generate:report`.
+
+```json
+{
+  "99":  { "type": "slack", "name": "Ops Slack", "url": "https://hooks.slack.com/services/...", "channel": "#ops" },
+  "100": { "type": "pagerduty", "serviceKey": "...", "account": "acme", "serviceName": "prod" },
+  "101": { "type": "opsgenie", "apiKey": "...", "region": "US", "priority": "P2" },
+  "102": { "type": "msteams", "url": "https://acme.webhook.office.com/..." },
+  "103": { "type": "webhook", "url": "https://example.com/hook", "method": "POST", "headers": { "Authorization": "Bearer ..." } }
+}
+```
+
+Partial entries are fine (e.g. just `"type": "pagerduty"`); they stay placeholders and the
+report names the missing fields. The file holds secrets and is git-ignored.
 
 ## Pipeline Scripts
 
 | Script | Description |
 |--------|-------------|
 | `npm run migrate:all` | Full pipeline end to end. |
-| `npm run export`      | Export `/checks` + `/tms/check` from Pingdom. |
-| `npm run convert:api` | Normalize the raw export payloads. |
+| `npm run export`      | Export `/checks` + `/tms/check`, plus `/alerting/contacts`, `/alerting/teams` and `/maintenance`, from Pingdom. |
+| `npm run convert:api` | Normalize the raw export payloads and build `exports/alert-plan.json` (alert channels + maintenance windows). |
 | `npm run filter-transaction` | Split normalized checks into `http-checks.json`, `tcp-checks.json`, `dns-checks.json`, `unsupported-checks.json`, `transaction-checks.json`. |
 | `npm run migrate:api` | Runs `convert:api`, `generate:checkly`, `generate:tcp`, `generate:dns`. |
 | `npm run generate:checkly` | `http`/`httpcustom` → `ApiCheck`. |
@@ -170,7 +207,7 @@ Other migration limitations:
 | `npm run generate:transaction-checks` | `BrowserCheck` constructs wrapping each spec. |
 | `npm run check:status` | Opt-in deactivation of checks that are `down`/`paused` in Pingdom. |
 | `npm run generate:groups` | Emit the `public_locations_group` + `private_locations_group`. |
-| `npm run add:defaults`    | Alert channels, checkly.config.ts, project package.json, variable scaffolding, update-mapping.ts, README. |
+| `npm run add:defaults`    | Alert channels and maintenance windows (from `alert-plan.json`), checkly.config.ts, project package.json, variable scaffolding, update-mapping.ts, README. |
 | `npm run generate:report` | `migration-report.{md,json}` + `migration-mapping.csv`. |
 
 ### Deploying the Generated Project
@@ -178,7 +215,7 @@ Other migration limitations:
 ```bash
 cd checkly-migrated/<account-name>
 cat migration-report.md         # review what migrated / what needs manual attention
-# Edit default_resources/alertChannels.ts to point at your real channels
+# Review default_resources/alertChannels.ts; set the URL of every TODO integration webhook
 # Edit variables/secrets.json to fill in any secrets (step 05's basic_auth stays inline).
 npm run create-variables        # optional: push env vars to Checkly
 npm run test:public             # dry run
@@ -272,9 +309,10 @@ checkly-migrated/<account-name>/
 │   ├── tcp/{public,private}/        # TcpMonitor constructs
 │   ├── dns/{public,private}/        # DnsMonitor constructs
 │   ├── browser/{public,private}/    # BrowserCheck constructs (wraps Playwright specs)
-│   └── groups/{public,private}/     # CheckGroupV2 definitions
+│   ├── groups/{public,private}/     # CheckGroupV2 definitions
+│   └── maintenance/{public,private}/ # MaintenanceWindow constructs from Pingdom /maintenance
 ├── tests/browser/{public,private}/  # Playwright specs translated from TMS
-├── default_resources/alertChannels.ts
+├── default_resources/alertChannels.ts   # one channel per Pingdom notification target
 ├── variables/
 │   ├── env-variables.json
 │   ├── secrets.json
