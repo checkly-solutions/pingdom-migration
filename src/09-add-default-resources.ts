@@ -1,7 +1,8 @@
 /**
  * Step 09 — scaffold the generated project's "default" resources:
  *
- *   default_resources/alertChannels.ts
+ *   default_resources/alertChannels.ts           (one channel per Pingdom notification target)
+ *   __checks__/maintenance/{public,private}/maintenance-windows.check.ts
  *   checkly.config.ts
  *   checkly.public.config.ts
  *   checkly.private.config.ts
@@ -11,58 +12,15 @@
  *   update-mapping.ts
  *
  * Reads:
- *   exports/pingdom-contacts.json  (optional — written here if PINGDOM_SYNC_CONTACTS=true)
+ *   exports/alert-plan.json  (from step 02)
  */
 
 import 'dotenv/config';
-import { writeFile, mkdir } from 'fs/promises';
+import { writeFile, mkdir, readFile } from 'fs/promises';
 import { existsSync } from 'fs';
-import { clientFromEnv } from './shared/pingdom-client.ts';
-import { getAccountName, getOutputRoot } from './shared/output-config.ts';
-
-async function maybeExportContacts(outPath: string) {
-  if (process.env.PINGDOM_SYNC_CONTACTS !== 'true') return null;
-  try {
-    const client = clientFromEnv();
-    const res = await client.get<{ contacts: unknown[] }>('/alerting/contacts');
-    await writeFile(outPath, JSON.stringify(res, null, 2), 'utf-8');
-    return res.contacts?.length ?? 0;
-  } catch (err) {
-    console.warn(`  Warning: failed to fetch Pingdom contacts: ${(err as Error).message}`);
-    return null;
-  }
-}
-
-const ALERT_CHANNELS_TS = `import {
-  EmailAlertChannel,
-  // SlackAlertChannel,
-  // WebhookAlertChannel,
-  // OpsgenieAlertChannel,
-  // PagerdutyAlertChannel,
-} from "checkly/constructs";
-
-/**
- * Edit this file to point alerts at your real channels before deploying.
- * The migrated Pingdom contacts, teams, and integrations are exported to
- * exports/pingdom-contacts.json (when PINGDOM_SYNC_CONTACTS=true) — use that
- * list to recreate the right Checkly alert channels here.
- *
- * Examples:
- *   new SlackAlertChannel("slack-alerts", { url: "https://hooks.slack.com/...", channel: "#alerts" })
- *   new WebhookAlertChannel("webhook-alerts", { name: "ops", url: "https://example.com/hook", method: "POST" })
- */
-
-const email = new EmailAlertChannel("migrated-default-email", {
-  address: "alerts@example.com",
-  sendRecovery: true,
-  sendFailure: true,
-  sendDegraded: true,
-  sslExpiry: true,
-  sslExpiryThreshold: 30,
-});
-
-export const alertChannels = [email];
-`;
+import { getAccountName, getExportsDir, getOutputRoot } from './shared/output-config.ts';
+import { renderAlertChannelsTs, renderMaintenanceWindowsTs } from './shared/alerting.ts';
+import type { AlertPlan } from './shared/types.ts';
 
 function configTs(accountName: string, variant: 'all' | 'public' | 'private') {
   const checkMatch =
@@ -289,8 +247,10 @@ export CHECKLY_ACCOUNT_ID=00000000-0000-0000-0000-000000000000
 npm run create-variables
 \`\`\`
 
-## 5. Configure alert channels
-Edit \`default_resources/alertChannels.ts\` — ships with a placeholder email channel.
+## 5. Review alert channels
+\`default_resources/alertChannels.ts\` holds one channel per Pingdom email/SMS target and
+integration; each check imports the channels it alerted in Pingdom. Webhook channels marked
+\`TODO\` stand in for Pingdom integrations: set their real URL before deploying.
 
 ## 6. Dry-run and deploy
 \`\`\`bash
@@ -318,7 +278,24 @@ async function main() {
   await mkdir(`${root}/default_resources`, { recursive: true });
   await mkdir(`${root}/variables`, { recursive: true });
 
-  await writeFile(`${root}/default_resources/alertChannels.ts`, ALERT_CHANNELS_TS, 'utf-8');
+  const planPath = `${await getExportsDir()}/alert-plan.json`;
+  const plan = existsSync(planPath) ? (JSON.parse(await readFile(planPath, 'utf-8')) as AlertPlan) : null;
+  if (!plan) console.warn(`  Warning: ${planPath} missing — run "npm run convert:api"; writing an empty alertChannels.ts.`);
+  await writeFile(`${root}/default_resources/alertChannels.ts`, renderAlertChannelsTs(plan), 'utf-8');
+  for (const lt of ['public', 'private'] as const) {
+    const windows = (plan?.maintenanceWindows ?? []).filter((w) => w.locationType === lt);
+    await mkdir(`${root}/__checks__/maintenance/${lt}`, { recursive: true });
+    await writeFile(
+      `${root}/__checks__/maintenance/${lt}/maintenance-windows.check.ts`,
+      renderMaintenanceWindowsTs(windows),
+      'utf-8',
+    );
+  }
+  if (plan) {
+    console.log(
+      `Wrote ${plan.channels.length} alert channel(s) and ${plan.maintenanceWindows.length} maintenance window(s).`,
+    );
+  }
 
   await writeFile(`${root}/checkly.config.ts`, configTs(accountName, 'all'), 'utf-8');
   await writeFile(`${root}/checkly.public.config.ts`, configTs(accountName, 'public'), 'utf-8');
@@ -338,10 +315,6 @@ async function main() {
 
   await writeFile(`${root}/README.md`, README(accountName), 'utf-8');
 
-  const contactsCount = await maybeExportContacts(`${root}/exports/pingdom-contacts.json`);
-  if (contactsCount != null) {
-    console.log(`Exported ${contactsCount} Pingdom contacts to exports/pingdom-contacts.json`);
-  }
 
   console.log(`Default resources written under ${root}`);
 }

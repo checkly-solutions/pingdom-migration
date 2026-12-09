@@ -5,9 +5,18 @@
  *   exports/pingdom-uptime-export.json
  *   exports/pingdom-transaction-export.json
  *
+ *   exports/pingdom-alerting-export.json (contacts, teams, maintenance; optional)
+ *
  * Writes:
  *   exports/normalized-uptime.json
  *   exports/normalized-transaction.json
+ *   exports/alert-plan.json  (generated alert channels + maintenance windows, consumed by step 09)
+ *   exports/pingdom-integrations.template.json  (every integration ID, to fill in when known)
+ *
+ * Optional input:
+ *   PINGDOM_INTEGRATIONS_FILE (default ./pingdom-integrations.json) — what each Pingdom
+ *   integration ID is (slack/pagerduty/opsgenie/msteams/webhook + settings). Pingdom's API
+ *   returns only the IDs; anything not described here becomes a placeholder.
  */
 
 import 'dotenv/config';
@@ -21,7 +30,11 @@ import {
   normalizeRequestHeaders,
 } from './shared/utils.ts';
 import { classifyTargets } from './shared/location-classifier.ts';
+import { buildAlertPlan, normalizeAlerting, renderIntegrationsTemplate } from './shared/alerting.ts';
 import type {
+  AlertingExport,
+  IntegrationConfig,
+  NormalizedCheckBase,
   NormalizedDnsCheck,
   NormalizedHttpCheck,
   NormalizedTcpCheck,
@@ -36,6 +49,34 @@ import type {
   UptimeExport,
 } from './shared/types.ts';
 
+/** Read the optional integrations mapping file: { "<id>": { type, ... } } or [{ id, type, ... }]. */
+async function loadIntegrationConfigs(): Promise<{ configs: Record<string, IntegrationConfig>; file?: string }> {
+  const explicit = process.env.PINGDOM_INTEGRATIONS_FILE?.trim();
+  const file = explicit || './pingdom-integrations.json';
+  if (!existsSync(file)) {
+    if (explicit) {
+      console.error(`PINGDOM_INTEGRATIONS_FILE not found: ${explicit}`);
+      process.exit(1);
+    }
+    return { configs: {} };
+  }
+  const raw = JSON.parse(await readFile(file, 'utf-8')) as unknown;
+  const entries: Array<[string, Record<string, unknown>]> = Array.isArray(raw)
+    ? raw.map((e) => [String((e as { id?: unknown }).id), e as Record<string, unknown>])
+    : Object.entries(raw as Record<string, Record<string, unknown>>);
+  const configs: Record<string, IntegrationConfig> = {};
+  for (const [id, entry] of entries) {
+    if (id.startsWith('_') || !/^\d+$/.test(id) || typeof entry !== 'object' || entry === null) continue;
+    const clean = Object.fromEntries(
+      Object.entries(entry).filter(([k, v]) => !k.startsWith('_') && k !== 'id' && v !== '' && v !== null),
+    ) as IntegrationConfig;
+    if (clean.type) clean.type = String(clean.type).toLowerCase();
+    configs[id] = clean;
+  }
+  console.log(`Read ${Object.keys(configs).length} integration description(s) from ${file}`);
+  return { configs, file };
+}
+
 function pingdomStatusToActivated(status?: string, pingdomActive?: boolean): boolean {
   if (typeof pingdomActive === 'boolean') return pingdomActive;
   if (!status) return true;
@@ -44,9 +85,51 @@ function pingdomStatusToActivated(status?: string, pingdomActive?: boolean): boo
   return status !== 'paused';
 }
 
+/** Fields shared by every normalized uptime check: tags, locations, frequency, alerting. */
+function uptimeBase(detail: PingdomCheckDetail, warnings: string[]): Omit<NormalizedCheckBase, 'pingdomType'> {
+  const http = detail.type?.http ?? detail.type?.httpcustom;
+  const frequencyMinutes = detail.resolution ?? 5;
+  return {
+    pingdomId: String(detail.id),
+    name: detail.name,
+    tags: flattenPingdomTags(detail.tags),
+    autoTags: (detail.tags ?? []).filter((t) => t.type === 'a').map((t) => t.name),
+    locations: mapUptimeProbeFiltersToChecklyLocations(detail.probe_filters),
+    originalLocations: detail.probe_filters ?? [],
+    locationType: 'public',
+    privateLocations: [],
+    status: detail.status,
+    frequencyMinutes,
+    responseTimeThresholdMs:
+      typeof detail.responsetime_threshold === 'number' ? detail.responsetime_threshold : undefined,
+    sendNotificationWhenDown: detail.sendnotificationwhendown,
+    activated: pingdomStatusToActivated(detail.status),
+    warnings,
+    alerting: normalizeAlerting(
+      {
+        sendNotificationWhenDown: detail.sendnotificationwhendown,
+        notifyAgainEvery: detail.notifyagainevery,
+        frequencyMinutes,
+        notifyWhenBackUp: detail.notifywhenbackup,
+        sslDownDaysBefore: detail.ssl_down_days_before ?? http?.ssl_down_days_before,
+        customMessage: detail.custom_message,
+        severity: detail.severity_level,
+        contactIds: detail.userids,
+        teamIds: detail.teams ?? detail.teamids,
+        integrationIds: detail.integrationids,
+      },
+      warnings,
+    ),
+  };
+}
+
+function verifyCertificate(detail: PingdomCheckDetail): boolean | undefined {
+  const http = detail.type?.http ?? detail.type?.httpcustom;
+  return detail.verify_certificate ?? http?.verify_certificate;
+}
+
 function normalizeHttp(detail: PingdomCheckDetail): NormalizedHttpCheck | NormalizedUnsupportedCheck {
   const warnings: string[] = [];
-  const tags = flattenPingdomTags(detail.tags);
   const config = detail.type.http!;
   const hostname = detail.hostname ?? '';
   const encrypted = config.encryption ?? (config.port === 443);
@@ -70,27 +153,16 @@ function normalizeHttp(detail: PingdomCheckDetail): NormalizedHttpCheck | Normal
       : undefined;
 
   return {
-    pingdomId: String(detail.id),
-    name: detail.name,
+    ...uptimeBase(detail, warnings),
     pingdomType: 'http',
-    tags,
-    locations: mapUptimeProbeFiltersToChecklyLocations(detail.probe_filters),
-    originalLocations: detail.probe_filters ?? [],
-    locationType: 'public',
-    privateLocations: [],
-    status: detail.status,
-    frequencyMinutes: detail.resolution ?? 5,
-    responseTimeThresholdMs:
-      typeof detail.responsetime_threshold === 'number' ? detail.responsetime_threshold : undefined,
-    sendNotificationWhenDown: detail.sendnotificationwhendown,
-    activated: pingdomStatusToActivated(detail.status),
-    warnings,
     request: {
       url,
       method,
       headers: filteredHeaders,
       body: hasPostData ? config.postdata : undefined,
       basicAuth,
+      skipSSL: verifyCertificate(detail) === false ? true : undefined,
+      ipFamily: detail.ipv6 ? 'IPv6' : undefined,
     },
     assertions: {
       statusCode: 200,
@@ -104,7 +176,6 @@ function normalizeHttp(detail: PingdomCheckDetail): NormalizedHttpCheck | Normal
 
 function normalizeHttpCustom(detail: PingdomCheckDetail): NormalizedHttpCheck {
   const warnings: string[] = [];
-  const tags = flattenPingdomTags(detail.tags);
   const config = detail.type.httpcustom!;
   const hostname = detail.hostname ?? '';
   const encrypted = config.encryption ?? (config.port === 443);
@@ -127,22 +198,16 @@ function normalizeHttpCustom(detail: PingdomCheckDetail): NormalizedHttpCheck {
       : undefined;
 
   return {
-    pingdomId: String(detail.id),
-    name: detail.name,
+    ...uptimeBase(detail, warnings),
     pingdomType: 'httpcustom',
-    tags,
-    locations: mapUptimeProbeFiltersToChecklyLocations(detail.probe_filters),
-    originalLocations: detail.probe_filters ?? [],
-    locationType: 'public',
-    privateLocations: [],
-    status: detail.status,
-    frequencyMinutes: detail.resolution ?? 5,
-    responseTimeThresholdMs:
-      typeof detail.responsetime_threshold === 'number' ? detail.responsetime_threshold : undefined,
-    sendNotificationWhenDown: detail.sendnotificationwhendown,
-    activated: pingdomStatusToActivated(detail.status),
-    warnings,
-    request: { url, method: 'GET', headers: [], basicAuth },
+    request: {
+      url,
+      method: 'GET',
+      headers: [],
+      basicAuth,
+      skipSSL: verifyCertificate(detail) === false ? true : undefined,
+      ipFamily: detail.ipv6 ? 'IPv6' : undefined,
+    },
     assertions: {
       statusCode: 200,
       maxResponseTimeMs:
@@ -161,23 +226,11 @@ function normalizeTcp(detail: PingdomCheckDetail): NormalizedTcpCheck {
     );
   }
   return {
-    pingdomId: String(detail.id),
-    name: detail.name,
+    ...uptimeBase(detail, warnings),
     pingdomType: 'tcp',
-    tags: flattenPingdomTags(detail.tags),
-    locations: mapUptimeProbeFiltersToChecklyLocations(detail.probe_filters),
-    originalLocations: detail.probe_filters ?? [],
-    locationType: 'public',
-    privateLocations: [],
-    status: detail.status,
-    frequencyMinutes: detail.resolution ?? 5,
-    responseTimeThresholdMs:
-      typeof detail.responsetime_threshold === 'number' ? detail.responsetime_threshold : undefined,
-    sendNotificationWhenDown: detail.sendnotificationwhendown,
-    activated: pingdomStatusToActivated(detail.status),
-    warnings,
     hostname: detail.hostname ?? '',
     port: config.port,
+    ipFamily: detail.ipv6 ? 'IPv6' : undefined,
     stringToSend: config.stringtosend,
     stringToExpect: config.stringtoexpect,
   };
@@ -185,22 +238,13 @@ function normalizeTcp(detail: PingdomCheckDetail): NormalizedTcpCheck {
 
 function normalizeDns(detail: PingdomCheckDetail): NormalizedDnsCheck {
   const config = detail.type.dns!;
+  const warnings: string[] = [];
+  if (detail.ipv6) {
+    warnings.push('pingdom ipv6=true; Checkly DnsMonitor has no IP family option, the query runs over the default network.');
+  }
   return {
-    pingdomId: String(detail.id),
-    name: detail.name,
+    ...uptimeBase(detail, warnings),
     pingdomType: 'dns',
-    tags: flattenPingdomTags(detail.tags),
-    locations: mapUptimeProbeFiltersToChecklyLocations(detail.probe_filters),
-    originalLocations: detail.probe_filters ?? [],
-    locationType: 'public',
-    privateLocations: [],
-    status: detail.status,
-    frequencyMinutes: detail.resolution ?? 5,
-    responseTimeThresholdMs:
-      typeof detail.responsetime_threshold === 'number' ? detail.responsetime_threshold : undefined,
-    sendNotificationWhenDown: detail.sendnotificationwhendown,
-    activated: pingdomStatusToActivated(detail.status),
-    warnings: [],
     query: detail.hostname ?? '',
     nameServer: config.nameserver,
     expectedIp: config.expectedip,
@@ -219,21 +263,8 @@ function normalizeUnsupported(
     imap: 'Checkly has no IMAP monitor — this check cannot be migrated.',
   };
   return {
-    pingdomId: String(detail.id),
-    name: detail.name,
+    ...uptimeBase(detail, [reasons[pingdomType]]),
     pingdomType,
-    tags: flattenPingdomTags(detail.tags),
-    locations: mapUptimeProbeFiltersToChecklyLocations(detail.probe_filters),
-    originalLocations: detail.probe_filters ?? [],
-    locationType: 'public',
-    privateLocations: [],
-    status: detail.status,
-    frequencyMinutes: detail.resolution ?? 5,
-    responseTimeThresholdMs:
-      typeof detail.responsetime_threshold === 'number' ? detail.responsetime_threshold : undefined,
-    sendNotificationWhenDown: detail.sendnotificationwhendown,
-    activated: pingdomStatusToActivated(detail.status),
-    warnings: [reasons[pingdomType]],
     reason: reasons[pingdomType],
     rawType: (detail.type as unknown as Record<string, Record<string, unknown>>)[pingdomType],
   };
@@ -292,25 +323,43 @@ function normalizeUptimeCheck(detail: PingdomCheckDetail): NormalizedUptimeCheck
 }
 
 function normalizeTransactionCheck(detail: PingdomTmsCheckDetail): NormalizedTransactionCheck {
-  const tags = Array.isArray(detail.tags)
-    ? (detail.tags as unknown as Array<string | { name: string }>).map((t) =>
-        typeof t === 'string' ? t : t?.name,
-      ).filter((t): t is string => Boolean(t))
-    : [];
+  const rawTags = Array.isArray(detail.tags) ? detail.tags : [];
+  const tags = rawTags
+    .map((t) => (typeof t === 'string' ? t : t?.name))
+    .filter((t): t is string => Boolean(t));
+  const autoTags = rawTags
+    .filter((t): t is { name: string; type?: string } => typeof t === 'object' && t?.type === 'a')
+    .map((t) => t.name);
+  const warnings: string[] = [];
+  const frequencyMinutes = detail.interval ?? 10;
+  if (detail.severity_level) tags.push(`severity:${String(detail.severity_level).toLowerCase()}`);
   return {
     pingdomId: String(detail.id),
     name: detail.name,
     pingdomType: 'tms',
     tags,
+    autoTags,
     locations: mapTmsRegionToChecklyLocations(detail.region),
     originalLocations: detail.region ? [`region:${detail.region}`] : [],
     locationType: 'public',
     privateLocations: [],
     status: detail.status,
-    frequencyMinutes: detail.interval ?? 10,
+    frequencyMinutes,
     sendNotificationWhenDown: detail.send_notification_when_down,
     activated: detail.active !== false,
-    warnings: [],
+    warnings,
+    alerting: normalizeAlerting(
+      {
+        sendNotificationWhenDown: detail.send_notification_when_down,
+        frequencyMinutes,
+        customMessage: detail.custom_message,
+        severity: detail.severity_level,
+        contactIds: detail.contact_ids,
+        teamIds: detail.team_ids,
+        integrationIds: detail.integration_ids,
+      },
+      warnings,
+    ),
     tmsType: detail.type ?? 'script',
     steps: detail.steps ?? [],
     metadata: detail.metadata,
@@ -352,7 +401,47 @@ async function main() {
     return applyLocationClassification(n, urls[0] ?? '', urls.slice(1));
   });
 
+  // Resolve contacts/teams/integrations into shared Checkly channels (fills alerting.channelVars).
+  const alertingPath = `${exportsDir}/pingdom-alerting-export.json`;
+  const alertingExport = existsSync(alertingPath)
+    ? (JSON.parse(await readFile(alertingPath, 'utf-8')) as AlertingExport)
+    : null;
+  const integrations = await loadIntegrationConfigs();
+  const plan = buildAlertPlan(
+    [
+      ...uptimeNormalized.map((c) => ({
+        key: `uptime:${c.pingdomId}`,
+        kind: 'uptime' as const,
+        pingdomId: c.pingdomId,
+        name: c.name,
+        tags: c.tags,
+        locationType: c.locationType,
+        alerting: c.alerting,
+        warnings: c.warnings,
+      })),
+      ...tmsNormalized.map((c) => ({
+        key: `tms:${c.pingdomId}`,
+        kind: 'tms' as const,
+        pingdomId: c.pingdomId,
+        name: c.name,
+        tags: c.tags,
+        locationType: c.locationType,
+        alerting: c.alerting,
+        warnings: c.warnings,
+      })),
+    ],
+    alertingExport,
+    integrations.configs,
+    integrations.file,
+  );
+
   await mkdir(exportsDir, { recursive: true });
+  await writeFile(`${exportsDir}/alert-plan.json`, JSON.stringify(plan, null, 2), 'utf-8');
+  await writeFile(
+    `${exportsDir}/pingdom-integrations.template.json`,
+    JSON.stringify(renderIntegrationsTemplate(plan), null, 2),
+    'utf-8',
+  );
   const uptimeOut: NormalizedUptimeExport = {
     generatedAt: new Date().toISOString(),
     totalCount: uptimeNormalized.length,
@@ -373,6 +462,15 @@ async function main() {
   console.log(`Normalized ${uptimeNormalized.length} uptime checks:`);
   for (const [k, v] of Object.entries(typeCounts)) console.log(`  - ${k}: ${v}`);
   console.log(`Normalized ${tmsNormalized.length} transaction checks.`);
+  console.log(
+    `Alert plan: ${plan.channels.length} alert channel(s), ${plan.maintenanceWindows.length} maintenance window(s).`,
+  );
+  const pending = plan.integrations.filter((i) => i.status === 'needs-input');
+  console.log(
+    `Integrations: ${plan.integrations.length} used, ${plan.integrations.length - pending.length} configured, ${pending.length} need input` +
+      (pending.length ? ` (fill in ${exportsDir}/pingdom-integrations.template.json)` : ''),
+  );
+  for (const w of plan.warnings) console.warn(`  Warning: ${w}`);
   const privateCount = [...uptimeNormalized, ...tmsNormalized].filter((c) => c.locationType === 'private').length;
   if (privateCount) {
     console.log(`${privateCount} check(s) target internal hosts and were routed to a private location.`);

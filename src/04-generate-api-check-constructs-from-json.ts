@@ -24,10 +24,10 @@ import {
   filterAndRemapTags,
   generateLogicalId,
   responseTimeBounds,
-  retryStrategyFromPingdom,
   sanitizeFilename,
 } from './shared/utils.ts';
 import { groupRef, locationLines, locationTypeOf } from './shared/location-classifier.ts';
+import { alertChannelImport, alertingComment, alertingLines, maintenanceTag } from './shared/alerting.ts';
 import type { NormalizedHttpCheck } from './shared/types.ts';
 
 function assertionsBlock(check: NormalizedHttpCheck): string {
@@ -62,14 +62,27 @@ function bodyBlock(body: string | undefined, bodyType: string): string {
   return `    body: \`${escapeTemplateLiteral(body)}\`,\n    bodyType: "${bodyType}",`;
 }
 
+/** Optional request lines (headers, auth, body, TLS, IP family), blank ones omitted. */
+function requestExtras(check: NormalizedHttpCheck, bodyType: string): string {
+  return [
+    headersBlock(check.request.headers),
+    basicAuthBlock(check.request.basicAuth),
+    bodyBlock(check.request.body, bodyType),
+    check.request.skipSSL ? '    skipSSL: true,' : '',
+    check.request.ipFamily ? `    ipFamily: "${check.request.ipFamily}",` : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
+}
+
 function constructSource(check: NormalizedHttpCheck): string {
   const logicalId = `api-${generateLogicalId(check.name)}-${check.pingdomId}`;
-  const sanitizedTags = filterAndRemapTags(check.tags);
+  const sanitizedTags = filterAndRemapTags(check.tags, new Set(check.autoTags ?? []));
   const migrationTag = `migration_check_id:${check.pingdomId}`;
   const sourceTag = `source:pingdom`;
   const warningTag = check.warnings.length ? ' (see warnings)' : '';
 
-  const extraTags = [...new Set([...sanitizedTags, sourceTag, migrationTag])];
+  const extraTags = [...new Set([...sanitizedTags, sourceTag, migrationTag, maintenanceTag(check)])];
   const tagsLiteral = JSON.stringify(extraTags);
 
   const { max, degraded } = responseTimeBounds(check.responseTimeThresholdMs ?? 15000);
@@ -85,13 +98,15 @@ function constructSource(check: NormalizedHttpCheck): string {
     : '';
 
   return `${header}${warnings}
+${alertingComment(check.alerting)}
 import {
   ApiCheck,
   AssertionBuilder,
   Frequency,
   RetryStrategyBuilder,
+  AlertEscalationBuilder,
 } from "checkly/constructs";
-import { alertChannels } from "../../../default_resources/alertChannels";
+${alertChannelImport(check.alerting)}
 ${groupRef(check).importLine}
 
 new ApiCheck("${logicalId}", {
@@ -103,9 +118,7 @@ new ApiCheck("${logicalId}", {
     assertions: [
 ${assertionsBlock(check)}
     ],
-${headersBlock(check.request.headers)}
-${basicAuthBlock(check.request.basicAuth)}
-${bodyBlock(check.request.body, bodyType)}
+${requestExtras(check, bodyType)}
   },
   frequency: Frequency.${frequency},
 ${locationLines(check)}
@@ -113,8 +126,7 @@ ${locationLines(check)}
   maxResponseTime: ${max},
   activated: ${check.activated},
   muted: false,
-  retryStrategy: ${retryStrategyFromPingdom(check.sendNotificationWhenDown)},
-  alertChannels,
+${alertingLines(check.alerting)}
   group: ${groupRef(check).name},
 });
 `;

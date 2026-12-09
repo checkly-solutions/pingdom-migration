@@ -21,16 +21,16 @@ import {
   filterAndRemapTags,
   generateLogicalId,
   responseTimeBounds,
-  retryStrategyFromPingdom,
   sanitizeFilename,
 } from './shared/utils.ts';
 import { groupRef, locationLines, locationTypeOf } from './shared/location-classifier.ts';
+import { alertChannelImport, alertingComment, alertingLines, maintenanceTag } from './shared/alerting.ts';
 import type { NormalizedDnsCheck } from './shared/types.ts';
 
 function constructSource(check: NormalizedDnsCheck, includeGroupImport: boolean): string {
   const logicalId = `dns-${generateLogicalId(check.name)}-${check.pingdomId}`;
-  const sanitizedTags = filterAndRemapTags(check.tags);
-  const extraTags = [...new Set([...sanitizedTags, 'source:pingdom', `migration_check_id:${check.pingdomId}`])];
+  const sanitizedTags = filterAndRemapTags(check.tags, new Set(check.autoTags ?? []));
+  const extraTags = [...new Set([...sanitizedTags, 'source:pingdom', `migration_check_id:${check.pingdomId}`, maintenanceTag(check)])];
   const { max, degraded } = responseTimeBounds(check.responseTimeThresholdMs ?? 15000);
   const frequency = convertFrequencyMinutes(check.frequencyMinutes);
   const group = groupRef(check);
@@ -44,13 +44,15 @@ function constructSource(check: NormalizedDnsCheck, includeGroupImport: boolean)
   return `/**
  * Migrated from Pingdom check: ${check.pingdomId} — ${check.name}
  */
+${alertingComment(check.alerting)}
 import {
   DnsMonitor,
   DnsAssertionBuilder,
   Frequency,
   RetryStrategyBuilder,
+  AlertEscalationBuilder,
 } from "checkly/constructs";
-import { alertChannels } from "../../../default_resources/alertChannels";
+${alertChannelImport(check.alerting)}
 ${groupImport}
 
 new DnsMonitor("${logicalId}", {
@@ -69,8 +71,7 @@ ${locationLines(check)}
   maxResponseTime: ${max},
   activated: ${check.activated},
   muted: false,
-  retryStrategy: ${retryStrategyFromPingdom(check.sendNotificationWhenDown)},
-  alertChannels,
+${alertingLines(check.alerting)}
 ${groupLine}});
 `;
 }

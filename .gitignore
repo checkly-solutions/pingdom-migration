@@ -10,3 +10,4 @@ checkly-migrated/
 *.log
 .pingdom-openapi.yaml
 pingdom-checks*.json
+pingdom-integrations*.json

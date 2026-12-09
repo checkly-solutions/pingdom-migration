@@ -1,9 +1,10 @@
 /**
  * Step 01 — export everything from Pingdom.
  *
- * Writes two JSON files under <output>/exports/:
+ * Writes three JSON files under <output>/exports/:
  *   - pingdom-uptime-export.json      (all /checks with full per-check detail)
  *   - pingdom-transaction-export.json (all /tms/check with full per-check detail)
+ *   - pingdom-alerting-export.json    (/alerting/contacts, /alerting/teams, /maintenance)
  *
  * Reads optional filters from env:
  *   PINGDOM_TAGS_TO_MIGRATE   OR-filter by Pingdom tag names (case-insensitive)
@@ -23,6 +24,10 @@ import { existsSync } from 'fs';
 import { clientFromEnv } from './shared/pingdom-client.ts';
 import { getExportsDir } from './shared/output-config.ts';
 import type {
+  AlertingExport,
+  PingdomContact,
+  PingdomMaintenanceWindow,
+  PingdomTeam,
   PingdomCheckDetail,
   PingdomCheckListItem,
   PingdomTmsCheckDetail,
@@ -132,7 +137,9 @@ async function exportUptime(idFilter: IdFilter, tagFilter: Set<string>): Promise
   for (const summary of filtered) {
     i += 1;
     try {
-      const detail = await client.get<{ check: PingdomCheckDetail }>(`/checks/${summary.id}`);
+      const detail = await client.get<{ check: PingdomCheckDetail }>(`/checks/${summary.id}`, {
+        include_teams: true,
+      });
       if (detail?.check) details.push(detail.check);
     } catch (err) {
       console.warn(`  Warning: failed to fetch uptime check ${summary.id}: ${(err as Error).message}`);
@@ -160,7 +167,9 @@ async function exportTransaction(idFilter: IdFilter, tagFilter: Set<string>): Pr
   console.log(`  ${index.length} transaction checks found`);
 
   const filtered = index.filter((c) => {
-    const names = Array.isArray(c.tags) ? (c.tags as unknown as string[]) : [];
+    const names = (c.tags ?? [])
+      .map((t) => (typeof t === 'string' ? t : t?.name))
+      .filter((t): t is string => Boolean(t));
     if (!tagListMatches(names, tagFilter)) return false;
     if (idFilter.requested && idFilter.tms.size > 0 && !idFilter.tms.has(c.id)) return false;
     return true;
@@ -189,6 +198,29 @@ async function exportTransaction(idFilter: IdFilter, tagFilter: Set<string>): Pr
   return { exportedAt: new Date().toISOString(), totalCount: details.length, checks: details };
 }
 
+/** Account-level alerting data the per-check contact/team/maintenance IDs point at. */
+async function exportAlerting(): Promise<AlertingExport> {
+  const client = clientFromEnv();
+  const errors: string[] = [];
+  async function fetchList<T>(path: string, key: string): Promise<T[]> {
+    try {
+      const res = await client.get<Record<string, T[]>>(path);
+      return res?.[key] ?? [];
+    } catch (err) {
+      const msg = `failed to fetch ${path}: ${(err as Error).message}`;
+      console.warn(`  Warning: ${msg}`);
+      errors.push(msg);
+      return [];
+    }
+  }
+  console.log('Fetching Pingdom alerting contacts, teams and maintenance windows...');
+  const contacts = await fetchList<PingdomContact>('/alerting/contacts', 'contacts');
+  const teams = await fetchList<PingdomTeam>('/alerting/teams', 'teams');
+  const maintenance = await fetchList<PingdomMaintenanceWindow>('/maintenance', 'maintenance');
+  console.log(`  ${contacts.length} contacts, ${teams.length} teams, ${maintenance.length} maintenance windows`);
+  return { exportedAt: new Date().toISOString(), contacts, teams, maintenance, errors };
+}
+
 async function main() {
   const exportsDir = await getExportsDir();
   await mkdir(exportsDir, { recursive: true });
@@ -211,11 +243,17 @@ async function main() {
     ? { exportedAt: new Date().toISOString(), totalCount: 0, checks: [] }
     : await exportTransaction(idFilter, tagFilter);
 
+  const alerting = await exportAlerting();
+
   await writeFile(`${exportsDir}/pingdom-uptime-export.json`, JSON.stringify(uptime, null, 2), 'utf-8');
+  await writeFile(`${exportsDir}/pingdom-alerting-export.json`, JSON.stringify(alerting, null, 2), 'utf-8');
   await writeFile(`${exportsDir}/pingdom-transaction-export.json`, JSON.stringify(transaction, null, 2), 'utf-8');
 
   console.log(`\nWrote ${exportsDir}/pingdom-uptime-export.json (${uptime.totalCount} checks)`);
   console.log(`Wrote ${exportsDir}/pingdom-transaction-export.json (${transaction.totalCount} checks)`);
+  console.log(
+    `Wrote ${exportsDir}/pingdom-alerting-export.json (${alerting.contacts.length} contacts, ${alerting.teams.length} teams, ${alerting.maintenance.length} maintenance windows)`,
+  );
 }
 
 main().catch((err) => {

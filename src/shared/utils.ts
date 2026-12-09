@@ -241,19 +241,6 @@ export function filterAndRemapTags(
   return result;
 }
 
-/** Linear retry strategy block derived from sendnotificationwhendown. */
-export function retryStrategyFromPingdom(sendNotificationWhenDown?: number): string {
-  // Pingdom "sendnotificationwhendown" = the number of consecutive down
-  // responses before alerting. We mirror that with a linear retry so Checkly
-  // waits similarly before alerting.
-  const retries = Math.max(0, Math.min(5, (sendNotificationWhenDown ?? 1) - 1));
-  if (retries === 0) return 'RetryStrategyBuilder.noRetries()';
-  return `RetryStrategyBuilder.linearStrategy({
-    maxRetries: ${retries},
-    baseBackoffSeconds: 30,
-  })`;
-}
-
 /** Build degraded/max response time pair from a single threshold, like
  * datadog-migrator does for TcpMonitor/DnsMonitor. */
 export function responseTimeBounds(maxMs?: number): { max: number; degraded: number } {

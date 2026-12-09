@@ -18,19 +18,19 @@ import {
   escapeString,
   filterAndRemapTags,
   generateLogicalId,
-  retryStrategyFromPingdom,
   sanitizeFilename,
 } from './shared/utils.ts';
 import { groupRef, locationLines, locationTypeOf } from './shared/location-classifier.ts';
+import { alertChannelImport, alertingComment, alertingLines, maintenanceTag } from './shared/alerting.ts';
 import type { NormalizedTransactionCheck, NormalizedTransactionExport } from './shared/types.ts';
 
 function constructSource(check: NormalizedTransactionCheck, slug: string): string {
   const logicalId = `browser-${generateLogicalId(check.name)}-${check.pingdomId}`;
   const tags = [
     ...new Set([
-      ...filterAndRemapTags(check.tags),
+      ...filterAndRemapTags(check.tags, new Set(check.autoTags ?? [])),
       'source:pingdom',
-      `migration_check_id:${check.pingdomId}`,
+      `migration_check_id:${check.pingdomId}`, maintenanceTag(check),
       `tms_type:${check.tmsType}`,
     ]),
   ];
@@ -38,12 +38,14 @@ function constructSource(check: NormalizedTransactionCheck, slug: string): strin
   return `/**
  * Migrated from Pingdom TMS check: ${check.pingdomId} — ${check.name}
  */
+${alertingComment(check.alerting)}
 import {
   BrowserCheck,
   Frequency,
   RetryStrategyBuilder,
+  AlertEscalationBuilder,
 } from "checkly/constructs";
-import { alertChannels } from "../../../default_resources/alertChannels";
+${alertChannelImport(check.alerting)}
 ${groupRef(check).importLine}
 
 new BrowserCheck("${logicalId}", {
@@ -56,9 +58,8 @@ new BrowserCheck("${logicalId}", {
 ${locationLines(check)}
   activated: ${check.activated},
   muted: false,
-  retryStrategy: ${retryStrategyFromPingdom(check.sendNotificationWhenDown)},
   runParallel: true,
-  alertChannels,
+${alertingLines(check.alerting)}
   group: ${groupRef(check).name},
 });
 `;
