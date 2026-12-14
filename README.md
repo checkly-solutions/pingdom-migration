@@ -108,14 +108,42 @@ which ones.
 
 ## What Gets Migrated
 
-| Pingdom check type | Checkly target        | Notes |
-|--------------------|----------------------|-------|
-| `http`             | `ApiCheck`           | URL, method (GET/POST inferred from `postdata`), basic auth, custom request headers, `shouldcontain`/`shouldnotcontain` body assertions, `responsetime_threshold`, probe region filter → Checkly locations. |
-| `httpcustom`       | `ApiCheck`           | Same as `http`. `additionalurls` (second XML file) is **not** migrated — Checkly `ApiCheck` has no equivalent; a WARNING comment is added. |
-| `tcp`              | `TcpMonitor`         | Hostname + port, response-time threshold. `stringtosend` / `stringtoexpect` are **not** supported — Checkly `TcpMonitor` only validates the TCP handshake; a WARNING comment is added. |
-| `dns`              | `DnsMonitor`         | `nameserver` → `nameServer`, `hostname` → `query`, `expectedip` → `DnsAssertionBuilder.textAnswer().contains(...)`. Defaults to `recordType: "A"`. |
-| TMS `script`       | `BrowserCheck` + Playwright spec | Each step is translated to Playwright. Unknown fn values become `// TODO:` blocks with the raw payload for manual review. |
-| TMS `recording`    | `BrowserCheck` + Playwright spec | Same translator; recorded playback steps usually still land on supported fns. |
+Pingdom ships uptime check types plus the TMS (Transaction Monitoring Service) type for scripted / recorded browser flows. Each row is the authoritative mapping to the best-fit Checkly construct.
+
+### Pingdom source types → Checkly constructs
+
+| Pingdom check type | Checkly target | Status | Notes |
+|---|---|---|---|
+| `http` | **UrlMonitor** when no headers / body / content assertions, else **ApiCheck** | ⚠️ Routes to ApiCheck regardless today | Smart UrlMonitor vs ApiCheck routing is a follow-up. Today: URL, method (GET/POST inferred from `postdata`), basic auth, custom request headers, `shouldcontain`/`shouldnotcontain` body assertions, `responsetime_threshold`, probe region filter → Checkly locations. |
+| `httpcustom` | **ApiCheck** | ✅ Implemented | Same as `http`. `additionalurls` (second XML file) is **not** migrated — Checkly `ApiCheck` has no equivalent; a WARNING comment is added. |
+| `http` (cert-only shape: bare URL, no `shouldcontain`, `ssl_down_days_before` set) | **SslMonitor** | ⚠️ Planned | When the HTTP check is effectively a cert-only check, emit an SslMonitor directly. Follow-up PR. |
+| `tcp` | **TcpMonitor** | ✅ Implemented | Hostname + port, response-time threshold. `stringtosend` / `stringtoexpect` are not supported — Checkly `TcpMonitor` only validates the TCP handshake; a WARNING comment is added. |
+| `dns` | **DnsMonitor** | ✅ Implemented | `nameserver` → `nameServer`, `hostname` → `query`, `expectedip` → `DnsAssertionBuilder.textAnswer().contains(...)`. Defaults to `recordType: "A"`. |
+| `ping` (ICMP) | **IcmpMonitor** | ⏳ Planned | Host and response-time threshold map cleanly. Not yet implemented; listed in migration report as "recreate manually" until the generator lands. |
+| `udp` | ❌ No Checkly equivalent | Documented | Checkly has no UDP monitor construct. |
+| `smtp` / `pop3` / `imap` | ❌ No Checkly equivalent | Documented | Checkly has no mail protocol monitors. |
+| TMS `script` | **BrowserCheck** + Playwright spec | ✅ Implemented | Each step is translated to Playwright. Unknown fn values become `// TODO:` blocks with the raw payload for manual review. |
+| TMS `recording` | **BrowserCheck** + Playwright spec | ✅ Implemented | Same translator; recorded playback steps usually still land on supported fns. |
+
+### Checkly constructs with no Pingdom equivalent
+
+| Checkly construct | Why not produced |
+|---|---|
+| `MultiStepCheck` | Pingdom has no multi-step API test type. TMS covers browser flows; those map to BrowserCheck. |
+| `TracerouteMonitor` | Pingdom has no traceroute check type. |
+| `GrpcMonitor` | Pingdom has no gRPC check type. |
+| `HeartbeatMonitor` | Pingdom has no scheduled-job heartbeat type. |
+| `PlaywrightCheck` | Checkly-native multi-browser suite construct; no Pingdom source counterpart. |
+| `AgenticCheck` | Checkly-native AI-driven monitor; no Pingdom source counterpart. |
+
+### Runtime audit against Checkly's live construct list
+
+Step 01 (`npm run export`) hits Checkly's official docs index (`/docs/llms.txt`) at startup and prints an audit line. If Checkly ships a construct that isn't in this migrator's known set (`src/shared/checkly-types-check.ts`), the exporter prints a `⚠` warning naming the new construct and pointing you here. The migration continues regardless — the audit is a passive signal, never a gate. Update `KNOWN_CHECKLY_TYPES` and `PINGDOM_MIGRATOR_PRODUCES` in that file when you teach a new mapping.
+
+### Other items copied across
+
+| Pingdom | Checkly | Notes |
+|---|---|---|
 | Pingdom tags       | Checkly tags         | Filterable via `PINGDOM_TAGS_EXCLUDE` / `PINGDOM_TAGS_REMAP`. Pingdom auto-tags (type `a`) can be dropped in one sweep with `PINGDOM_TAGS_EXCLUDE_ALL=true`. |
 | Paused checks      | `activated: false`   | Preserves the paused state. |
 | `userids`, `teams`, TMS `contact_ids` / `team_ids` | Email / SMS alert channels subscribed per check | One channel per unique Pingdom target (from `/alerting/contacts` and `/alerting/teams`), shared by every check that used it. Targets are filtered by the check's severity (HIGH/LOW). Paused contacts and mobile push targets are skipped. |
@@ -132,21 +160,9 @@ which ones.
 | Pingdom's down confirmation | `retryStrategy` single retry, different region | Kept separate from alerting (threshold and reminders). |
 | `down` / `unknown` | `activated: false` + tag | Only when `PINGDOM_CHECK_STATUS=true`. See [Failing Test Deactivation](#failing-test-deactivation). |
 
-### Not Migrated
+### Edge cases and limitations
 
-Checkly does not have an equivalent monitor for these Pingdom uptime types — the migration
-lists them in `migration-report.md` but writes no construct file:
-
-- **`udp`** — Checkly has no UDP monitor.
-- **`ping`** (ICMP) — not auto-migrated yet; recreate as a Checkly `IcmpMonitor`.
-- **`smtp`** — Checkly has no SMTP monitor.
-- **`pop3`** — Checkly has no POP3 monitor.
-- **`imap`** — Checkly has no IMAP monitor.
-
-If you need coverage for one of these, a Checkly heartbeat monitor + an external agent pinging
-the service is the usual workaround — it isn't produced by this tool.
-
-Other migration limitations:
+The mapping table above covers every Pingdom source type. These are the per-case limitations within the migrated types:
 
 - **Multi-URL `httpcustom` checks** — Pingdom's `additionalurls` XML aggregation has no
   Checkly equivalent. The primary URL migrates as a plain `ApiCheck`; the extra XML target
