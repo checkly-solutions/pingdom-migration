@@ -23,6 +23,7 @@ import { mkdir, writeFile, readFile } from 'fs/promises';
 import { existsSync } from 'fs';
 import { clientFromEnv } from './shared/pingdom-client.ts';
 import { getExportsDir } from './shared/output-config.ts';
+import { auditChecklyTypes, logAuditResult } from './shared/checkly-types-check.ts';
 import type {
   AlertingExport,
   PingdomContact,
@@ -224,6 +225,11 @@ async function exportAlerting(): Promise<AlertingExport> {
 async function main() {
   const exportsDir = await getExportsDir();
   await mkdir(exportsDir, { recursive: true });
+
+  // Passive audit against Checkly's live construct list. Warns if Checkly
+  // ships a construct this migrator does not know about. Never fatal.
+  const audit = await auditChecklyTypes();
+  logAuditResult(audit);
 
   const idFilter = await parseIdFilter();
   const tagFilter = parseTagFilter();
