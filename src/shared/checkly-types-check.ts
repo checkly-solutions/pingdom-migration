@@ -31,7 +31,8 @@ const KNOWN_CHECKLY_TYPES: ReadonlySet<string> = new Set([
 
 /** What this migrator currently produces. */
 const PINGDOM_MIGRATOR_PRODUCES: ReadonlySet<string> = new Set([
-  'ApiCheck',     // http, httpcustom
+  'UrlMonitor',   // http (bare GET, no headers/body/auth/content assertion)
+  'ApiCheck',     // http, httpcustom (everything else)
   'TcpMonitor',   // tcp
   'DnsMonitor',   // dns
   'BrowserCheck', // TMS script / recording
