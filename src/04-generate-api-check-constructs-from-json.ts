@@ -1,5 +1,5 @@
 /**
- * Step 04 — generate Checkly ApiCheck constructs from normalized Pingdom http/httpcustom checks.
+ * Step 04 — generate Checkly constructs for normalized Pingdom http/httpcustom checks.
  *
  * Reads:
  *   exports/http-checks.json
@@ -7,6 +7,14 @@
  * Writes:
  *   __checks__/api/{public,private}/<slug>.check.ts
  *   __checks__/api/{public,private}/index.ts
+ *   __checks__/url/{public,private}/<slug>.check.ts
+ *   __checks__/url/{public,private}/index.ts
+ *
+ * Routing (see src/shared/http-routing.ts for the predicate):
+ *   - GET + no headers + no body + no basic auth + no content assertion
+ *       → UrlMonitor  (cheaper, lighter — the right primitive for pure URL reachability)
+ *   - anything else
+ *       → ApiCheck    (headers, body, auth, or shouldcontain/shouldnotcontain)
  *
  * Pingdom has no private locations, but checks that target internal hosts are
  * classified `private` in step 02 and land under `private/` with `privateLocations`.
@@ -28,7 +36,10 @@ import {
 } from './shared/utils.ts';
 import { groupRef, locationLines, locationTypeOf } from './shared/location-classifier.ts';
 import { alertChannelImport, alertingComment, alertingLines, maintenanceTag } from './shared/alerting.ts';
+import { shouldBeUrlMonitor } from './shared/http-routing.ts';
 import type { NormalizedHttpCheck } from './shared/types.ts';
+
+type TargetKind = 'api' | 'url';
 
 function assertionsBlock(check: NormalizedHttpCheck): string {
   const lines: string[] = [];
@@ -75,8 +86,7 @@ function requestExtras(check: NormalizedHttpCheck, bodyType: string): string {
     .join('\n');
 }
 
-function constructSource(check: NormalizedHttpCheck): string {
-  const logicalId = `api-${generateLogicalId(check.name)}-${check.pingdomId}`;
+function commonHeader(check: NormalizedHttpCheck): { header: string; warnings: string; tagsLiteral: string } {
   const sanitizedTags = filterAndRemapTags(check.tags, new Set(check.autoTags ?? []));
   const migrationTag = `migration_check_id:${check.pingdomId}`;
   const sourceTag = `source:pingdom`;
@@ -85,10 +95,6 @@ function constructSource(check: NormalizedHttpCheck): string {
   const extraTags = [...new Set([...sanitizedTags, sourceTag, migrationTag, maintenanceTag(check)])];
   const tagsLiteral = JSON.stringify(extraTags);
 
-  const { max, degraded } = responseTimeBounds(check.responseTimeThresholdMs ?? 15000);
-  const frequency = convertFrequencyMinutes(check.frequencyMinutes);
-  const bodyType = detectBodyType(check.request.headers, Boolean(check.request.body));
-
   const header = `/**
  * Migrated from Pingdom check: ${check.pingdomId} — ${check.name}${warningTag}
  */`;
@@ -96,6 +102,16 @@ function constructSource(check: NormalizedHttpCheck): string {
   const warnings = check.warnings.length
     ? `\n// WARNING(s) during migration:\n${check.warnings.map((w) => `//   - ${w}`).join('\n')}\n`
     : '';
+
+  return { header, warnings, tagsLiteral };
+}
+
+function apiCheckSource(check: NormalizedHttpCheck): string {
+  const logicalId = `api-${generateLogicalId(check.name)}-${check.pingdomId}`;
+  const { header, warnings, tagsLiteral } = commonHeader(check);
+  const { max, degraded } = responseTimeBounds(check.responseTimeThresholdMs ?? 15000);
+  const frequency = convertFrequencyMinutes(check.frequencyMinutes);
+  const bodyType = detectBodyType(check.request.headers, Boolean(check.request.body));
 
   return `${header}${warnings}
 ${alertingComment(check.alerting)}
@@ -132,6 +148,61 @@ ${alertingLines(check.alerting)}
 `;
 }
 
+function urlMonitorSource(check: NormalizedHttpCheck): string {
+  const logicalId = `url-${generateLogicalId(check.name)}-${check.pingdomId}`;
+  const { header, warnings, tagsLiteral } = commonHeader(check);
+  const { max, degraded } = responseTimeBounds(check.responseTimeThresholdMs ?? 15000);
+  const frequency = convertFrequencyMinutes(check.frequencyMinutes);
+
+  // Pingdom sets statusCode: 200 on every normalized http check; preserve the
+  // explicit assertion so the UrlMonitor has the same success criterion as the
+  // source. If something downstream ever omits it, default to < 400.
+  const statusAssertion = check.assertions.statusCode
+    ? `UrlAssertionBuilder.statusCode().equals(${check.assertions.statusCode})`
+    : `UrlAssertionBuilder.statusCode().lessThan(400)`;
+
+  const requestLines = [
+    `    url: "${escapeString(check.request.url)}",`,
+    `    followRedirects: true,`,
+    check.request.skipSSL ? `    skipSSL: true,` : '',
+    check.request.ipFamily ? `    ipFamily: "${check.request.ipFamily}",` : '',
+    `    assertions: [`,
+    `      ${statusAssertion},`,
+    `    ],`,
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  return `${header}${warnings}
+${alertingComment(check.alerting)}
+import {
+  UrlMonitor,
+  UrlAssertionBuilder,
+  Frequency,
+  RetryStrategyBuilder,
+  AlertEscalationBuilder,
+} from "checkly/constructs";
+${alertChannelImport(check.alerting)}
+${groupRef(check).importLine}
+
+new UrlMonitor("${logicalId}", {
+  name: "${escapeString(check.name)}",
+  tags: ${tagsLiteral},
+  request: {
+${requestLines}
+  },
+  frequency: Frequency.${frequency},
+${locationLines(check)}
+  degradedResponseTime: ${degraded},
+  maxResponseTime: ${max},
+  activated: ${check.activated},
+  muted: false,
+${alertingLines(check.alerting)}
+  group: ${groupRef(check).name},
+});
+`;
+}
+
 async function main() {
   const exportsDir = await getExportsDir();
   const root = await getOutputRoot();
@@ -144,30 +215,49 @@ async function main() {
     checks: NormalizedHttpCheck[];
   };
 
-  const indexExports: Record<'public' | 'private', string[]> = { public: [], private: [] };
-  const seen = new Set<string>();
+  type Counts = Record<'public' | 'private', string[]>;
+  const indexExports: Record<TargetKind, Counts> = {
+    api: { public: [], private: [] },
+    url: { public: [], private: [] },
+  };
+  const seen: Record<TargetKind, Set<string>> = {
+    api: new Set<string>(),
+    url: new Set<string>(),
+  };
 
-  for (const lt of ['public', 'private'] as const) {
-    await mkdir(`${root}/__checks__/api/${lt}`, { recursive: true });
+  for (const target of ['api', 'url'] as const) {
+    for (const lt of ['public', 'private'] as const) {
+      await mkdir(`${root}/__checks__/${target}/${lt}`, { recursive: true });
+    }
   }
 
   for (const check of data.checks) {
+    const target: TargetKind = shouldBeUrlMonitor(check) ? 'url' : 'api';
     let slug = sanitizeFilename(check.name, check.pingdomId);
-    if (seen.has(slug)) slug = `${slug}-${check.pingdomId}`;
-    seen.add(slug);
+    if (seen[target].has(slug)) slug = `${slug}-${check.pingdomId}`;
+    seen[target].add(slug);
 
     const lt = locationTypeOf(check);
-    await writeFile(`${root}/__checks__/api/${lt}/${slug}.check.ts`, constructSource(check), 'utf-8');
-    indexExports[lt].push(`export * from "./${slug}.check";`);
+    const source = target === 'url' ? urlMonitorSource(check) : apiCheckSource(check);
+    await writeFile(`${root}/__checks__/${target}/${lt}/${slug}.check.ts`, source, 'utf-8');
+    indexExports[target][lt].push(`export * from "./${slug}.check";`);
   }
 
-  for (const lt of ['public', 'private'] as const) {
-    const body = indexExports[lt].length ? indexExports[lt].join('\n') + '\n' : 'export {};\n';
-    await writeFile(`${root}/__checks__/api/${lt}/index.ts`, body, 'utf-8');
+  for (const target of ['api', 'url'] as const) {
+    for (const lt of ['public', 'private'] as const) {
+      const body = indexExports[target][lt].length
+        ? indexExports[target][lt].join('\n') + '\n'
+        : 'export {};\n';
+      await writeFile(`${root}/__checks__/${target}/${lt}/index.ts`, body, 'utf-8');
+    }
   }
 
+  const apiTotal = indexExports.api.public.length + indexExports.api.private.length;
+  const urlTotal = indexExports.url.public.length + indexExports.url.private.length;
   console.log(
-    `Wrote ${data.checks.length} ApiCheck constructs (public: ${indexExports.public.length}, private: ${indexExports.private.length})`,
+    `Wrote ${data.checks.length} http check constructs — ` +
+      `ApiCheck: ${apiTotal} (public: ${indexExports.api.public.length}, private: ${indexExports.api.private.length}), ` +
+      `UrlMonitor: ${urlTotal} (public: ${indexExports.url.public.length}, private: ${indexExports.url.private.length})`,
   );
 }
 

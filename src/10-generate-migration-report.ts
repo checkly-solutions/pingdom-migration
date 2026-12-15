@@ -31,6 +31,7 @@ import { existsSync } from 'fs';
 import { getExportsDir, getOutputRoot } from './shared/output-config.ts';
 import { generateLogicalId, sanitizeFilename } from './shared/utils.ts';
 import { locationTypeOf } from './shared/location-classifier.ts';
+import { shouldBeUrlMonitor } from './shared/http-routing.ts';
 import type {
   AlertPlan,
   MigrationMappingRow,
@@ -67,6 +68,7 @@ type AnyCheck = NormalizedUptimeCheck | NormalizedTransactionCheck;
 const UNSUPPORTED_TYPES = new Set(['udp', 'ping', 'smtp', 'pop3', 'imap']);
 
 const CHECKLY_TYPES = [
+  { key: 'UrlMonitor', label: 'URL Monitors', dir: 'url' },
   { key: 'ApiCheck', label: 'API Checks', dir: 'api' },
   { key: 'BrowserCheck', label: 'Browser Checks (from TMS)', dir: 'browser' },
   { key: 'TcpMonitor', label: 'TCP Monitors', dir: 'tcp' },
@@ -97,7 +99,9 @@ function checklyTypeFor(c: AnyCheck): string {
   switch (c.pingdomType) {
     case 'http':
     case 'httpcustom':
-      return 'ApiCheck';
+      // Step 04 routes bare GET + no headers / body / auth / content assertions
+      // to UrlMonitor; everything else to ApiCheck.
+      return shouldBeUrlMonitor(c as NormalizedHttpCheck) ? 'UrlMonitor' : 'ApiCheck';
     case 'tcp':
       return 'TcpMonitor';
     case 'dns':
@@ -156,7 +160,10 @@ function collectCredentials(uptime: NormalizedUptimeCheck[], tms: NormalizedTran
   for (const c of uptime) {
     if (c.pingdomType !== 'http' && c.pingdomType !== 'httpcustom') continue;
     const h = c as NormalizedHttpCheck;
-    const base = { pingdomId: c.pingdomId, name: c.name, checklyType: 'ApiCheck', locationType: locationTypeOf(c) };
+    // UrlMonitor carries no basicAuth/headers so the loop below won't fire on
+    // one, but route the label through the same predicate for accuracy.
+    const checklyType = shouldBeUrlMonitor(h) ? 'UrlMonitor' : 'ApiCheck';
+    const base = { pingdomId: c.pingdomId, name: c.name, checklyType, locationType: locationTypeOf(c) };
     if (h.request.basicAuth) {
       out.push({ ...base, kind: 'Basic auth password', where: 'request.basicAuth', suggestedKey: suggestedSecretKey(c.pingdomId, 'PASSWORD') });
     }
