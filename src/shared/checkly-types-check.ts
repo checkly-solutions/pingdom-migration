@@ -36,6 +36,7 @@ const PINGDOM_MIGRATOR_PRODUCES: ReadonlySet<string> = new Set([
   'ApiCheck',     // http, httpcustom (everything else)
   'TcpMonitor',   // tcp
   'DnsMonitor',   // dns
+  'IcmpMonitor',  // ping
   'BrowserCheck', // TMS script / recording
 ]);
 
