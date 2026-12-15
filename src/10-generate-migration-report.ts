@@ -65,7 +65,7 @@ interface StepWarning {
 
 type AnyCheck = NormalizedUptimeCheck | NormalizedTransactionCheck;
 
-const UNSUPPORTED_TYPES = new Set(['udp', 'ping', 'smtp', 'pop3', 'imap']);
+const UNSUPPORTED_TYPES = new Set(['udp', 'smtp', 'pop3', 'imap']);
 
 const CHECKLY_TYPES = [
   { key: 'SslMonitor', label: 'SSL Monitors', dir: 'ssl' },
@@ -74,10 +74,10 @@ const CHECKLY_TYPES = [
   { key: 'BrowserCheck', label: 'Browser Checks (from TMS)', dir: 'browser' },
   { key: 'TcpMonitor', label: 'TCP Monitors', dir: 'tcp' },
   { key: 'DnsMonitor', label: 'DNS Monitors', dir: 'dns' },
+  { key: 'IcmpMonitor', label: 'ICMP Monitors', dir: 'icmp' },
 ] as const;
 
 const UNSUPPORTED_LABELS: Record<string, string> = {
-  ping: 'Ping (ICMP)',
   udp: 'UDP',
   smtp: 'SMTP',
   pop3: 'POP3',
@@ -111,6 +111,8 @@ function checklyTypeFor(c: AnyCheck): string {
       return 'TcpMonitor';
     case 'dns':
       return 'DnsMonitor';
+    case 'ping':
+      return 'IcmpMonitor';
     case 'tms':
       return 'BrowserCheck';
     default:

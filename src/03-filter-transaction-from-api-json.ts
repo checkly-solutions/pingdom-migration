@@ -10,6 +10,7 @@
  *   exports/http-checks.json
  *   exports/tcp-checks.json
  *   exports/dns-checks.json
+ *   exports/icmp-checks.json
  *   exports/unsupported-checks.json
  *   exports/transaction-checks.json  (passthrough of the TMS file)
  */
@@ -21,6 +22,7 @@ import { getExportsDir } from './shared/output-config.ts';
 import type {
   NormalizedDnsCheck,
   NormalizedHttpCheck,
+  NormalizedIcmpCheck,
   NormalizedTcpCheck,
   NormalizedTransactionExport,
   NormalizedUnsupportedCheck,
@@ -43,6 +45,7 @@ async function main() {
   const http: NormalizedHttpCheck[] = [];
   const tcp: NormalizedTcpCheck[] = [];
   const dns: NormalizedDnsCheck[] = [];
+  const icmp: NormalizedIcmpCheck[] = [];
   const unsupported: NormalizedUnsupportedCheck[] = [];
 
   for (const c of uptime.checks) {
@@ -56,6 +59,9 @@ async function main() {
         break;
       case 'dns':
         dns.push(c as NormalizedDnsCheck);
+        break;
+      case 'ping':
+        icmp.push(c as NormalizedIcmpCheck);
         break;
       default:
         unsupported.push(c as NormalizedUnsupportedCheck);
@@ -76,6 +82,10 @@ async function main() {
     JSON.stringify({ generatedAt: stamp(), totalCount: dns.length, checks: dns }, null, 2),
   );
   await writeFile(
+    `${exportsDir}/icmp-checks.json`,
+    JSON.stringify({ generatedAt: stamp(), totalCount: icmp.length, checks: icmp }, null, 2),
+  );
+  await writeFile(
     `${exportsDir}/unsupported-checks.json`,
     JSON.stringify({ generatedAt: stamp(), totalCount: unsupported.length, checks: unsupported }, null, 2),
   );
@@ -87,6 +97,7 @@ async function main() {
   console.log(`HTTP:        ${http.length}`);
   console.log(`TCP:         ${tcp.length}`);
   console.log(`DNS:         ${dns.length}`);
+  console.log(`ICMP (ping): ${icmp.length}`);
   console.log(`Unsupported: ${unsupported.length}`);
   console.log(`Transaction: ${transaction.totalCount}`);
 }

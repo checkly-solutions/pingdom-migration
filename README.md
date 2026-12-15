@@ -119,7 +119,7 @@ Pingdom ships uptime check types plus the TMS (Transaction Monitoring Service) t
 | `http` (cert-only shape: HTTPS, bare URL path `/`, no `shouldcontain`, `ssl_down_days_before` set) | **SslMonitor** | ✅ Implemented | Takes precedence over the UrlMonitor / ApiCheck decision. `ssl_down_days_before` → `sslConfig.alertDaysBeforeExpiry` + hard `SslAssertionBuilder.certificate("daysUntilExpiry").greaterThan(N)`. Hostname + port parsed from the URL (default 443). `verify_certificate: false` becomes `sslConfig.skipChainValidation: true` with a comment flagging the contradiction. |
 | `tcp` | **TcpMonitor** | ✅ Implemented | Hostname + port, response-time threshold. `stringtosend` / `stringtoexpect` are not supported — Checkly `TcpMonitor` only validates the TCP handshake; a WARNING comment is added. |
 | `dns` | **DnsMonitor** | ✅ Implemented | `nameserver` → `nameServer`, `hostname` → `query`, `expectedip` → `DnsAssertionBuilder.textAnswer().contains(...)`. Defaults to `recordType: "A"`. |
-| `ping` (ICMP) | **IcmpMonitor** | ⏳ Planned | Host and response-time threshold map cleanly. Not yet implemented; listed in migration report as "recreate manually" until the generator lands. |
+| `ping` (ICMP) | **IcmpMonitor** | ✅ Implemented | `detail.hostname` → `request.hostname`; `detail.ipv6: true` → `ipFamily: "IPv6"`. Pingdom's ping has no per-check config beyond the host — frequency, response-time threshold, alerting, tags, maintenance come from the common base like every other type. |
 | `udp` | ❌ No Checkly equivalent | Documented | Checkly has no UDP monitor construct. |
 | `smtp` / `pop3` / `imap` | ❌ No Checkly equivalent | Documented | Checkly has no mail protocol monitors. |
 | TMS `script` | **BrowserCheck** + Playwright spec | ✅ Implemented | Each step is translated to Playwright. Unknown fn values become `// TODO:` blocks with the raw payload for manual review. |
@@ -214,10 +214,11 @@ report names the missing fields. The file holds secrets and is git-ignored.
 | `npm run export`      | Export `/checks` + `/tms/check`, plus `/alerting/contacts`, `/alerting/teams` and `/maintenance`, from Pingdom. |
 | `npm run convert:api` | Normalize the raw export payloads and build `exports/alert-plan.json` (alert channels + maintenance windows). |
 | `npm run filter-transaction` | Split normalized checks into `http-checks.json`, `tcp-checks.json`, `dns-checks.json`, `unsupported-checks.json`, `transaction-checks.json`. |
-| `npm run migrate:api` | Runs `convert:api`, `generate:checkly`, `generate:tcp`, `generate:dns`. |
+| `npm run migrate:api` | Runs `convert:api`, `generate:checkly`, `generate:tcp`, `generate:dns`, `generate:icmp`. |
 | `npm run generate:checkly` | `http`/`httpcustom` → `SslMonitor` (cert-only shape), `UrlMonitor` (pure GET reachability), or `ApiCheck` (headers / body / auth / content assertion). |
 | `npm run generate:tcp` | `tcp` → `TcpMonitor`. |
 | `npm run generate:dns` | `dns` → `DnsMonitor`. |
+| `npm run generate:icmp` | `ping` → `IcmpMonitor`. |
 | `npm run migrate:transaction` | Runs `generate:transaction-specs` + `generate:transaction-checks`. |
 | `npm run generate:transaction-specs` | TMS steps → `tests/browser/public/*.spec.ts`. |
 | `npm run generate:transaction-checks` | `BrowserCheck` constructs wrapping each spec. |
@@ -326,6 +327,7 @@ checkly-migrated/<account-name>/
 │   ├── api/{public,private}/        # ApiCheck constructs (http with headers/body/auth/assertion, httpcustom)
 │   ├── tcp/{public,private}/        # TcpMonitor constructs
 │   ├── dns/{public,private}/        # DnsMonitor constructs
+│   ├── icmp/{public,private}/       # IcmpMonitor constructs (from Pingdom ping checks)
 │   ├── browser/{public,private}/    # BrowserCheck constructs (wraps Playwright specs)
 │   ├── groups/{public,private}/     # CheckGroupV2 definitions
 │   └── maintenance/{public,private}/ # MaintenanceWindow constructs from Pingdom /maintenance

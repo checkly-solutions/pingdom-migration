@@ -37,6 +37,7 @@ import type {
   NormalizedCheckBase,
   NormalizedDnsCheck,
   NormalizedHttpCheck,
+  NormalizedIcmpCheck,
   NormalizedTcpCheck,
   NormalizedTransactionCheck,
   NormalizedTransactionExport,
@@ -251,13 +252,26 @@ function normalizeDns(detail: PingdomCheckDetail): NormalizedDnsCheck {
   };
 }
 
+function normalizeIcmp(detail: PingdomCheckDetail): NormalizedIcmpCheck {
+  const warnings: string[] = [];
+  const hostname = detail.hostname ?? '';
+  if (!hostname) {
+    warnings.push('pingdom ping check has no hostname; IcmpMonitor target will be empty and needs manual fix.');
+  }
+  return {
+    ...uptimeBase(detail, warnings),
+    pingdomType: 'ping',
+    hostname,
+    ipFamily: detail.ipv6 ? 'IPv6' : undefined,
+  };
+}
+
 function normalizeUnsupported(
   detail: PingdomCheckDetail,
-  pingdomType: 'udp' | 'ping' | 'smtp' | 'pop3' | 'imap',
+  pingdomType: 'udp' | 'smtp' | 'pop3' | 'imap',
 ): NormalizedUnsupportedCheck {
   const reasons: Record<string, string> = {
     udp: 'Checkly has no UDP monitor — this check cannot be migrated.',
-    ping: 'Not auto-migrated yet — recreate manually as a Checkly IcmpMonitor (ICMP monitors are supported by checkly >= 7.x).',
     smtp: 'Checkly has no SMTP monitor — this check cannot be migrated.',
     pop3: 'Checkly has no POP3 monitor — this check cannot be migrated.',
     imap: 'Checkly has no IMAP monitor — this check cannot be migrated.',
@@ -277,7 +291,7 @@ function normalizeUptimeCheckRaw(detail: PingdomCheckDetail): NormalizedUptimeCh
   if (detail.type.tcp) return normalizeTcp(detail);
   if (detail.type.dns) return normalizeDns(detail);
   if (detail.type.udp) return normalizeUnsupported(detail, 'udp');
-  if (detail.type.ping) return normalizeUnsupported(detail, 'ping');
+  if (detail.type.ping) return normalizeIcmp(detail);
   if (detail.type.smtp) return normalizeUnsupported(detail, 'smtp');
   if (detail.type.pop3) return normalizeUnsupported(detail, 'pop3');
   if (detail.type.imap) return normalizeUnsupported(detail, 'imap');
@@ -316,6 +330,10 @@ function normalizeUptimeCheck(detail: PingdomCheckDetail): NormalizedUptimeCheck
     case 'dns': {
       const d = n as NormalizedDnsCheck;
       return applyLocationClassification(n, d.query, [d.nameServer]);
+    }
+    case 'ping': {
+      const p = n as NormalizedIcmpCheck;
+      return applyLocationClassification(n, p.hostname);
     }
     default:
       return applyLocationClassification(n, detail.hostname ?? '');
