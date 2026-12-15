@@ -31,6 +31,7 @@ const KNOWN_CHECKLY_TYPES: ReadonlySet<string> = new Set([
 
 /** What this migrator currently produces. */
 const PINGDOM_MIGRATOR_PRODUCES: ReadonlySet<string> = new Set([
+  'SslMonitor',   // http (cert-only shape: bare HTTPS URL + ssl_down_days_before set)
   'UrlMonitor',   // http (bare GET, no headers/body/auth/content assertion)
   'ApiCheck',     // http, httpcustom (everything else)
   'TcpMonitor',   // tcp

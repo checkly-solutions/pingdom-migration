@@ -116,7 +116,7 @@ Pingdom ships uptime check types plus the TMS (Transaction Monitoring Service) t
 |---|---|---|---|
 | `http` | **UrlMonitor** when GET with no custom headers / body / basic auth / content assertion, else **ApiCheck** | ✅ Implemented | Routing lives in `src/shared/http-routing.ts`. UrlMonitor is cheaper and lighter — the right primitive for pure URL reachability. Any demand UrlMonitor cannot carry (POST, headers, body, basic auth, `shouldcontain` / `shouldnotcontain`) forces ApiCheck. In both cases: URL, method, response-time threshold, probe region filter → Checkly locations, `verify_certificate` → `skipSSL`, `ipv6` → `ipFamily`. |
 | `httpcustom` | **ApiCheck** | ✅ Implemented | Always ApiCheck — `httpcustom` carries additional config beyond bare URL reachability. `additionalurls` (second XML file) is **not** migrated — Checkly `ApiCheck` has no equivalent; a WARNING comment is added. |
-| `http` (cert-only shape: bare URL, no `shouldcontain`, `ssl_down_days_before` set) | **SslMonitor** | ⚠️ Planned | When the HTTP check is effectively a cert-only check, emit an SslMonitor directly. Follow-up PR. |
+| `http` (cert-only shape: HTTPS, bare URL path `/`, no `shouldcontain`, `ssl_down_days_before` set) | **SslMonitor** | ✅ Implemented | Takes precedence over the UrlMonitor / ApiCheck decision. `ssl_down_days_before` → `sslConfig.alertDaysBeforeExpiry` + hard `SslAssertionBuilder.certificate("daysUntilExpiry").greaterThan(N)`. Hostname + port parsed from the URL (default 443). `verify_certificate: false` becomes `sslConfig.skipChainValidation: true` with a comment flagging the contradiction. |
 | `tcp` | **TcpMonitor** | ✅ Implemented | Hostname + port, response-time threshold. `stringtosend` / `stringtoexpect` are not supported — Checkly `TcpMonitor` only validates the TCP handshake; a WARNING comment is added. |
 | `dns` | **DnsMonitor** | ✅ Implemented | `nameserver` → `nameServer`, `hostname` → `query`, `expectedip` → `DnsAssertionBuilder.textAnswer().contains(...)`. Defaults to `recordType: "A"`. |
 | `ping` (ICMP) | **IcmpMonitor** | ⏳ Planned | Host and response-time threshold map cleanly. Not yet implemented; listed in migration report as "recreate manually" until the generator lands. |
@@ -215,7 +215,7 @@ report names the missing fields. The file holds secrets and is git-ignored.
 | `npm run convert:api` | Normalize the raw export payloads and build `exports/alert-plan.json` (alert channels + maintenance windows). |
 | `npm run filter-transaction` | Split normalized checks into `http-checks.json`, `tcp-checks.json`, `dns-checks.json`, `unsupported-checks.json`, `transaction-checks.json`. |
 | `npm run migrate:api` | Runs `convert:api`, `generate:checkly`, `generate:tcp`, `generate:dns`. |
-| `npm run generate:checkly` | `http`/`httpcustom` → `UrlMonitor` (pure GET reachability) or `ApiCheck` (headers / body / auth / content assertion). |
+| `npm run generate:checkly` | `http`/`httpcustom` → `SslMonitor` (cert-only shape), `UrlMonitor` (pure GET reachability), or `ApiCheck` (headers / body / auth / content assertion). |
 | `npm run generate:tcp` | `tcp` → `TcpMonitor`. |
 | `npm run generate:dns` | `dns` → `DnsMonitor`. |
 | `npm run migrate:transaction` | Runs `generate:transaction-specs` + `generate:transaction-checks`. |
@@ -321,6 +321,7 @@ into `migration-mapping.csv` after deploy.
 ```
 checkly-migrated/<account-name>/
 ├── __checks__/
+│   ├── ssl/{public,private}/        # SslMonitor constructs (cert-only http: bare HTTPS URL + ssl_down_days_before)
 │   ├── url/{public,private}/        # UrlMonitor constructs (bare GET http checks)
 │   ├── api/{public,private}/        # ApiCheck constructs (http with headers/body/auth/assertion, httpcustom)
 │   ├── tcp/{public,private}/        # TcpMonitor constructs
