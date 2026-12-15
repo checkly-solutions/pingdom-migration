@@ -442,8 +442,14 @@ export interface NormalizedDnsCheck extends NormalizedCheckBase {
   expectedIp: string;
 }
 
+export interface NormalizedIcmpCheck extends NormalizedCheckBase {
+  pingdomType: 'ping';
+  hostname: string;
+  ipFamily?: 'IPv4' | 'IPv6';
+}
+
 export interface NormalizedUnsupportedCheck extends NormalizedCheckBase {
-  pingdomType: 'udp' | 'ping' | 'smtp' | 'pop3' | 'imap';
+  pingdomType: 'udp' | 'smtp' | 'pop3' | 'imap';
   reason: string;
   rawType?: Record<string, unknown>;
 }
@@ -452,6 +458,7 @@ export type NormalizedUptimeCheck =
   | NormalizedHttpCheck
   | NormalizedTcpCheck
   | NormalizedDnsCheck
+  | NormalizedIcmpCheck
   | NormalizedUnsupportedCheck;
 
 export interface NormalizedTransactionCheck extends NormalizedCheckBase {

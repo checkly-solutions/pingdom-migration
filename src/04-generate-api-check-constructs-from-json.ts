@@ -5,12 +5,18 @@
  *   exports/http-checks.json
  *
  * Writes:
- *   __checks__/api/{public,private}/<slug>.check.ts
- *   __checks__/api/{public,private}/index.ts
+ *   __checks__/ssl/{public,private}/<slug>.check.ts
+ *   __checks__/ssl/{public,private}/index.ts
  *   __checks__/url/{public,private}/<slug>.check.ts
  *   __checks__/url/{public,private}/index.ts
+ *   __checks__/api/{public,private}/<slug>.check.ts
+ *   __checks__/api/{public,private}/index.ts
  *
- * Routing (see src/shared/http-routing.ts for the predicate):
+ * Routing (see src/shared/http-routing.ts for the predicates). Precedence,
+ * narrowest first:
+ *   - cert-only shape (HTTPS, bare URL path, no content assertion,
+ *     ssl_down_days_before set)
+ *       → SslMonitor  (the operator asked for cert-expiry monitoring)
  *   - GET + no headers + no body + no basic auth + no content assertion
  *       → UrlMonitor  (cheaper, lighter — the right primitive for pure URL reachability)
  *   - anything else
@@ -36,10 +42,10 @@ import {
 } from './shared/utils.ts';
 import { groupRef, locationLines, locationTypeOf } from './shared/location-classifier.ts';
 import { alertChannelImport, alertingComment, alertingLines, maintenanceTag } from './shared/alerting.ts';
-import { shouldBeUrlMonitor } from './shared/http-routing.ts';
+import { shouldBeSslMonitor, shouldBeUrlMonitor } from './shared/http-routing.ts';
 import type { NormalizedHttpCheck } from './shared/types.ts';
 
-type TargetKind = 'api' | 'url';
+type TargetKind = 'api' | 'url' | 'ssl';
 
 function assertionsBlock(check: NormalizedHttpCheck): string {
   const lines: string[] = [];
@@ -148,6 +154,62 @@ ${alertingLines(check.alerting)}
 `;
 }
 
+function sslMonitorSource(check: NormalizedHttpCheck): string {
+  const logicalId = `ssl-${generateLogicalId(check.name)}-${check.pingdomId}`;
+  const { header, warnings: warningBlock, tagsLiteral } = commonHeader(check);
+  const { max, degraded } = responseTimeBounds(check.responseTimeThresholdMs ?? 15000);
+  const frequency = convertFrequencyMinutes(check.frequencyMinutes);
+
+  // shouldBeSslMonitor guarantees a valid HTTPS URL; parse for hostname + port.
+  const urlObj = new URL(check.request.url);
+  const hostname = urlObj.hostname;
+  const port = urlObj.port ? Number(urlObj.port) : 443;
+  const expiryDays = check.alerting.sslExpiryDays!;
+
+  // verify_certificate: false is contradictory alongside ssl_down_days_before,
+  // but if both were set on the source carry the "be lenient on chain" intent
+  // across as skipChainValidation and note it.
+  const skipChain = check.request.skipSSL
+    ? '    skipChainValidation: true, // Pingdom verify_certificate was false — contradicts cert monitoring, but preserved as-is\n'
+    : '';
+
+  return `${header}${warningBlock}
+${alertingComment(check.alerting)}
+import {
+  SslMonitor,
+  SslAssertionBuilder,
+  Frequency,
+  RetryStrategyBuilder,
+  AlertEscalationBuilder,
+} from "checkly/constructs";
+${alertChannelImport(check.alerting)}
+${groupRef(check).importLine}
+
+new SslMonitor("${logicalId}", {
+  name: "${escapeString(check.name)}",
+  tags: ${tagsLiteral},
+  request: {
+    hostname: "${escapeString(hostname)}",
+    port: ${port},
+  },
+  sslConfig: {
+    alertDaysBeforeExpiry: ${expiryDays},
+${skipChain}  },
+  assertions: [
+    SslAssertionBuilder.certificate("daysUntilExpiry").greaterThan(${expiryDays}),
+  ],
+  frequency: Frequency.${frequency},
+${locationLines(check)}
+  degradedResponseTime: ${degraded},
+  maxResponseTime: ${max},
+  activated: ${check.activated},
+  muted: false,
+${alertingLines(check.alerting)}
+  group: ${groupRef(check).name},
+});
+`;
+}
+
 function urlMonitorSource(check: NormalizedHttpCheck): string {
   const logicalId = `url-${generateLogicalId(check.name)}-${check.pingdomId}`;
   const { header, warnings, tagsLiteral } = commonHeader(check);
@@ -217,33 +279,46 @@ async function main() {
 
   type Counts = Record<'public' | 'private', string[]>;
   const indexExports: Record<TargetKind, Counts> = {
-    api: { public: [], private: [] },
+    ssl: { public: [], private: [] },
     url: { public: [], private: [] },
+    api: { public: [], private: [] },
   };
   const seen: Record<TargetKind, Set<string>> = {
-    api: new Set<string>(),
+    ssl: new Set<string>(),
     url: new Set<string>(),
+    api: new Set<string>(),
   };
 
-  for (const target of ['api', 'url'] as const) {
+  for (const target of ['ssl', 'url', 'api'] as const) {
     for (const lt of ['public', 'private'] as const) {
       await mkdir(`${root}/__checks__/${target}/${lt}`, { recursive: true });
     }
   }
 
   for (const check of data.checks) {
-    const target: TargetKind = shouldBeUrlMonitor(check) ? 'url' : 'api';
+    // Narrowest match first: cert-only → SslMonitor; bare GET → UrlMonitor; else ApiCheck.
+    const target: TargetKind = shouldBeSslMonitor(check)
+      ? 'ssl'
+      : shouldBeUrlMonitor(check)
+        ? 'url'
+        : 'api';
+
     let slug = sanitizeFilename(check.name, check.pingdomId);
     if (seen[target].has(slug)) slug = `${slug}-${check.pingdomId}`;
     seen[target].add(slug);
 
     const lt = locationTypeOf(check);
-    const source = target === 'url' ? urlMonitorSource(check) : apiCheckSource(check);
+    const source =
+      target === 'ssl'
+        ? sslMonitorSource(check)
+        : target === 'url'
+          ? urlMonitorSource(check)
+          : apiCheckSource(check);
     await writeFile(`${root}/__checks__/${target}/${lt}/${slug}.check.ts`, source, 'utf-8');
     indexExports[target][lt].push(`export * from "./${slug}.check";`);
   }
 
-  for (const target of ['api', 'url'] as const) {
+  for (const target of ['ssl', 'url', 'api'] as const) {
     for (const lt of ['public', 'private'] as const) {
       const body = indexExports[target][lt].length
         ? indexExports[target][lt].join('\n') + '\n'
@@ -252,12 +327,14 @@ async function main() {
     }
   }
 
-  const apiTotal = indexExports.api.public.length + indexExports.api.private.length;
+  const sslTotal = indexExports.ssl.public.length + indexExports.ssl.private.length;
   const urlTotal = indexExports.url.public.length + indexExports.url.private.length;
+  const apiTotal = indexExports.api.public.length + indexExports.api.private.length;
   console.log(
     `Wrote ${data.checks.length} http check constructs — ` +
-      `ApiCheck: ${apiTotal} (public: ${indexExports.api.public.length}, private: ${indexExports.api.private.length}), ` +
-      `UrlMonitor: ${urlTotal} (public: ${indexExports.url.public.length}, private: ${indexExports.url.private.length})`,
+      `SslMonitor: ${sslTotal} (public: ${indexExports.ssl.public.length}, private: ${indexExports.ssl.private.length}), ` +
+      `UrlMonitor: ${urlTotal} (public: ${indexExports.url.public.length}, private: ${indexExports.url.private.length}), ` +
+      `ApiCheck: ${apiTotal} (public: ${indexExports.api.public.length}, private: ${indexExports.api.private.length})`,
   );
 }
 
